@@ -4846,6 +4846,46 @@ app.post('/admin/notas', autenticar, somenteGestao, async (req, res) => {
   } catch (e) { try { await client.query('ROLLBACK'); } catch(_){} client.release(); console.error('Erro salvar ajustes de notas:', e); res.status(500).json({ erro: 'Erro ao salvar os ajustes.' }); }
 });
 
+// ===== Pontuação automática (+1 / +2 / +3) — EXCLUSIVA da avaliação "Desempenho na Plataforma" =====
+// Soma pontos à nota atual (limite 10) de um aluno ou de toda a turma; marca a nota como manual.
+// As demais avaliações só aceitam ajuste manual (via POST /admin/notas).
+app.post('/admin/avaliacoes/:id/bonus', autenticar, somenteGestao, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const avId = Number(req.params.id);
+    const pontos = Number(req.body.pontos);
+    if (![1, 2, 3].includes(pontos)) { client.release(); return res.status(400).json({ erro: 'A pontuação deve ser 1, 2 ou 3.' }); }
+    const av = await client.query(
+      `SELECT id, turma_id, (nome ILIKE '%desempenho%plataforma%') AS auto FROM avaliacoes WHERE id = $1`, [avId]);
+    if (!av.rows.length) { client.release(); return res.status(404).json({ erro: 'Avaliação não encontrada.' }); }
+    if (!av.rows[0].auto) { client.release(); return res.status(400).json({ erro: 'A pontuação automática (+1/+2/+3) é exclusiva da avaliação da English Platform. As demais notas são ajustadas manualmente.' }); }
+    const turmaId = av.rows[0].turma_id;
+    let matriculas;
+    if (req.body.matricula_id) {
+      const m = await client.query(`SELECT id FROM matriculas WHERE id = $1 AND turma_id = $2 AND status = 'ativa'`, [Number(req.body.matricula_id), turmaId]);
+      if (!m.rows.length) { client.release(); return res.status(404).json({ erro: 'Matrícula não encontrada nesta turma (ou inativa).' }); }
+      matriculas = m.rows.map(r => r.id);
+    } else {
+      const m = await client.query(`SELECT id FROM matriculas WHERE turma_id = $1 AND status = 'ativa'`, [turmaId]);
+      if (!m.rows.length) { client.release(); return res.status(400).json({ erro: 'Nenhum aluno ativo nesta turma.' }); }
+      matriculas = m.rows.map(r => r.id);
+    }
+    await client.query('BEGIN');
+    let afetadas = 0;
+    for (const mat of matriculas) {
+      const r = await client.query(
+        `INSERT INTO notas (avaliacao_id, matricula_id, nota, manual, lancada_por, lancada_em)
+           VALUES ($1, $2, LEAST(10, $3::numeric), TRUE, $4, NOW())
+         ON CONFLICT (avaliacao_id, matricula_id)
+           DO UPDATE SET nota = LEAST(10, notas.nota + $3::numeric), manual = TRUE, lancada_por = $4, lancada_em = NOW()`,
+        [avId, mat, pontos, req.usuario.id]);
+      afetadas += r.rowCount;
+    }
+    await client.query('COMMIT'); client.release();
+    res.json({ ok: true, afetadas, pontos, escopo: req.body.matricula_id ? 'aluno' : 'turma' });
+  } catch (e) { try { await client.query('ROLLBACK'); } catch (_) {} client.release(); console.error('Erro pontuacao automatica:', e); res.status(500).json({ erro: 'Erro ao aplicar a pontuação.' }); }
+});
+
 // ===== Notas da Plataforma: prévia e lançamento manual (turma + período de atividades) =====
 async function rodarPrevia(turmaId, inicio, fim) {
   const q = await pool.query(
@@ -5036,7 +5076,19 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
       return sp > 0 ? Number((so / sp).toFixed(2)) : null;
     };
     const medias = { 1: mediaBim(1), 2: mediaBim(2) };
-    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens: r.rows, medias, media: medias[1] });
+    // Transparência: para a avaliação "Desempenho na Plataforma" ainda sem nota oficial
+    // lançada, anexa a nota PARCIAL (acerto puro já calculado) como prévia, em vez de "a corrigir".
+    const isDesemp = (nome) => /desempenho.*plataforma/i.test(nome || '');
+    let notaParcial = null;
+    if (r.rows.some(x => isDesemp(x.nome) && x.nota == null)) {
+      const pct = await computeDesempenhoPct(alunoId);
+      if (pct != null) notaParcial = Math.min(10, Math.round(pct) / 10);
+    }
+    const itens = r.rows.map(x => {
+      const auto = isDesemp(x.nome);
+      return { ...x, auto, parcial: (auto && x.nota == null) ? notaParcial : null };
+    });
+    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1] });
   } catch (e) { console.error('Erro portal notas:', e); res.status(500).json({ erro: 'Erro ao carregar as notas.' }); }
 });
 
@@ -7057,7 +7109,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.9 (Pre-Matricula publica + Iniciar matricula + PIX de professores)',
+      versao: '4.11 (Portal dos Pais: nota parcial de desempenho da plataforma no boletim, no lugar de "a corrigir")',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
@@ -7074,7 +7126,7 @@ initDB()
     console.error('Falha ao inicializar o banco:', e);
   })
   .finally(() => app.listen(PORT, () => {
-    console.log(`CEMIC Gestão — backend v4.9 rodando na porta ${PORT}`);
+    console.log(`CEMIC Gestão — backend v4.10 rodando na porta ${PORT}`);
     if (erroInicializacao) console.error('ATENÇÃO: o sistema subiu com falha de inicialização —', erroInicializacao);
     if (falhasMigracao.length) console.error('ATENÇÃO: migrações com falha —', falhasMigracao.join(' | '));
     marcarAtrasados().catch(() => {});
