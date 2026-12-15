@@ -432,6 +432,60 @@ async function initDB() {
   await pool.query(`ALTER TABLE pre_matriculas ADD COLUMN IF NOT EXISTS aluno_id INTEGER`);
   await pool.query(`ALTER TABLE pre_matriculas ADD COLUMN IF NOT EXISTS matricula_id INTEGER`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_pre_matriculas ON pre_matriculas (semestre, status, criado_em DESC)`);
+  // --- Prova de Recuperacao / 2a Chamada (v4.12) ---
+  await pool.query(`ALTER TABLE avaliacoes ADD COLUMN IF NOT EXISTS substitui_avaliacao_id INTEGER`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS provas_recuperacao (
+    id SERIAL PRIMARY KEY,
+    turma_id INTEGER NOT NULL,
+    professor_id INTEGER,
+    avaliacao_id INTEGER,
+    substitui_avaliacao_id INTEGER,
+    bimestre INTEGER NOT NULL DEFAULT 2,
+    titulo TEXT NOT NULL DEFAULT 'Recuperacao / 2a Chamada',
+    nota_maxima NUMERIC(5,2) NOT NULL DEFAULT 10,
+    status TEXT NOT NULL DEFAULT 'rascunho' CHECK (status IN ('rascunho','liberada','encerrada')),
+    criada_por TEXT,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    liberada_em TIMESTAMPTZ
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS prova_questoes (
+    id SERIAL PRIMARY KEY,
+    prova_id INTEGER NOT NULL REFERENCES provas_recuperacao(id) ON DELETE CASCADE,
+    ordem INTEGER NOT NULL,
+    tipo TEXT NOT NULL CHECK (tipo IN ('multipla','descritiva','audio')),
+    enunciado TEXT NOT NULL,
+    pontos NUMERIC(5,2) NOT NULL DEFAULT 0,
+    opcoes JSONB,
+    gabarito INTEGER,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS prova_alunos (
+    id SERIAL PRIMARY KEY,
+    prova_id INTEGER NOT NULL REFERENCES provas_recuperacao(id) ON DELETE CASCADE,
+    matricula_id INTEGER NOT NULL,
+    aluno_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pendente' CHECK (status IN ('pendente','respondida','corrigida')),
+    nota_final NUMERIC(5,2),
+    respondida_em TIMESTAMPTZ,
+    corrigida_em TIMESTAMPTZ,
+    UNIQUE (prova_id, matricula_id)
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS prova_respostas (
+    id SERIAL PRIMARY KEY,
+    prova_id INTEGER NOT NULL REFERENCES provas_recuperacao(id) ON DELETE CASCADE,
+    questao_id INTEGER NOT NULL REFERENCES prova_questoes(id) ON DELETE CASCADE,
+    aluno_id INTEGER NOT NULL,
+    resposta_texto TEXT,
+    opcao_escolhida INTEGER,
+    audio_base64 TEXT,
+    audio_mime TEXT,
+    pontos_obtidos NUMERIC(5,2),
+    corrigida BOOLEAN DEFAULT FALSE,
+    UNIQUE (questao_id, aluno_id)
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_prova_q ON prova_questoes (prova_id, ordem)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_prova_al ON prova_alunos (prova_id)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_prova_resp ON prova_respostas (prova_id, aluno_id)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS professor_pagamentos (
     id SERIAL PRIMARY KEY,
     professor_id INTEGER NOT NULL REFERENCES professores(id) ON DELETE CASCADE,
@@ -3621,6 +3675,307 @@ app.post('/admin/justificativas/:id/analisar', autenticar, somenteGestao, async 
 // PORTAL DO PROFESSOR
 // ============================================================
 const somenteProfessor = exigirPerfil('professor', 'master', 'secretaria');
+
+// ============================================================
+// Prova de Recuperacao / 2a Chamada (v4.12)
+// ============================================================
+async function turmaDaProva(provaId){
+  const r = await pool.query('SELECT turma_id FROM provas_recuperacao WHERE id = $1', [provaId]);
+  return r.rows.length ? r.rows[0].turma_id : null;
+}
+const PROVA_MIMES_AUDIO = { 'audio/webm':1,'audio/mpeg':1,'audio/mp4':1,'audio/ogg':1,'audio/wav':1,'audio/x-m4a':1,'audio/aac':1,'audio/3gpp':1 };
+const PROVA_AUDIO_MAX = 4 * 1024 * 1024;
+
+app.get('/professor/turmas/:id/avaliacoes-base', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma nao vinculada ao seu cadastro.' });
+    const r = await pool.query('SELECT id, nome, peso, bimestre FROM avaliacoes WHERE turma_id = $1 AND COALESCE(substitui_avaliacao_id,0) = 0 ORDER BY bimestre NULLS FIRST, id', [req.params.id]);
+    res.json(r.rows);
+  } catch(e){ console.error('Erro avaliacoes prof:', e); res.status(500).json({ erro: 'Erro ao listar avaliacoes.' }); }
+});
+
+app.get('/professor/turmas/:id/provas-recuperacao', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma nao vinculada ao seu cadastro.' });
+    const r = await pool.query(
+      `SELECT p.id, p.titulo, p.status, p.bimestre, p.nota_maxima, p.substitui_avaliacao_id, p.criado_em,
+              (SELECT COUNT(*)::int FROM prova_questoes q WHERE q.prova_id = p.id) AS n_questoes,
+              (SELECT COUNT(*)::int FROM prova_alunos a WHERE a.prova_id = p.id) AS n_alunos,
+              (SELECT COUNT(*)::int FROM prova_alunos a WHERE a.prova_id = p.id AND a.status='respondida') AS n_respondidas,
+              (SELECT COUNT(*)::int FROM prova_alunos a WHERE a.prova_id = p.id AND a.status='corrigida') AS n_corrigidas
+       FROM provas_recuperacao p WHERE p.turma_id = $1 ORDER BY p.criado_em DESC`, [req.params.id]);
+    res.json(r.rows);
+  } catch(e){ console.error('Erro listar provas:', e); res.status(500).json({ erro: 'Erro ao listar provas.' }); }
+});
+
+app.post('/professor/turmas/:id/provas-recuperacao', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma nao vinculada ao seu cadastro.' });
+    const bimestre = Number(req.body.bimestre) || 2;
+    const titulo = (req.body.titulo || 'Recuperacao / 2a Chamada').trim();
+    const substitui = req.body.substitui_avaliacao_id ? Number(req.body.substitui_avaliacao_id) : null;
+    if (substitui) { const t = await turmaDaAvaliacao(substitui); if (Number(t) !== Number(req.params.id)) return res.status(400).json({ erro: 'A avaliacao a ser substituida nao e desta turma.' }); }
+    const prof = escopoProfessor(req);
+    const r = await pool.query(
+      `INSERT INTO provas_recuperacao (turma_id, professor_id, substitui_avaliacao_id, bimestre, titulo, criada_por)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, [req.params.id, prof, substitui, bimestre, titulo, req.usuario.nome || null]);
+    res.status(201).json({ id: r.rows[0].id });
+  } catch(e){ console.error('Erro criar prova:', e); res.status(500).json({ erro: 'Erro ao criar a prova.' }); }
+});
+
+app.get('/professor/provas-recuperacao/:id', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Prova de turma nao vinculada ao seu cadastro.' });
+    const p = (await pool.query('SELECT * FROM provas_recuperacao WHERE id = $1', [req.params.id])).rows[0];
+    const questoes = (await pool.query('SELECT id, ordem, tipo, enunciado, pontos, opcoes, gabarito FROM prova_questoes WHERE prova_id = $1 ORDER BY ordem', [req.params.id])).rows;
+    const alunos = (await pool.query(
+      `SELECT pa.matricula_id, pa.aluno_id, pa.status, pa.nota_final, a.nome, a.codigo
+       FROM prova_alunos pa JOIN alunos a ON a.id = pa.aluno_id WHERE pa.prova_id = $1 ORDER BY a.nome`, [req.params.id])).rows;
+    res.json({ prova: p, questoes, alunos });
+  } catch(e){ console.error('Erro detalhe prova:', e); res.status(500).json({ erro: 'Erro ao abrir a prova.' }); }
+});
+
+app.put('/professor/provas-recuperacao/:id', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const p = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (p.status !== 'rascunho') return res.status(400).json({ erro: 'A prova ja foi liberada; nao pode ser editada.' });
+    const titulo = (req.body.titulo || 'Recuperacao / 2a Chamada').trim();
+    const bimestre = Number(req.body.bimestre) || 2;
+    const substitui = req.body.substitui_avaliacao_id ? Number(req.body.substitui_avaliacao_id) : null;
+    if (substitui) { const t = await turmaDaAvaliacao(substitui); if (Number(t) !== Number(turma)) return res.status(400).json({ erro: 'A avaliacao a ser substituida nao e desta turma.' }); }
+    await pool.query('UPDATE provas_recuperacao SET titulo=$1, bimestre=$2, substitui_avaliacao_id=$3 WHERE id=$4',[titulo,bimestre,substitui,req.params.id]);
+    res.json({ ok: true });
+  } catch(e){ console.error('Erro atualizar prova:', e); res.status(500).json({ erro: 'Erro ao atualizar a prova.' }); }
+});
+
+app.post('/professor/provas-recuperacao/:id/questoes', autenticar, somenteProfessor, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) { return res.status(404).json({ erro: 'Prova nao encontrada.' }); }
+    if (!await podeTurma(req, turma)) { return res.status(403).json({ erro: 'Sem acesso a esta prova.' }); }
+    const head = (await pool.query('SELECT status, nota_maxima FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (head.status !== 'rascunho') { return res.status(400).json({ erro: 'A prova ja foi liberada; nao pode ser editada.' }); }
+    const qs = Array.isArray(req.body.questoes) ? req.body.questoes : [];
+    if (!qs.length) { return res.status(400).json({ erro: 'Inclua ao menos uma questao.' }); }
+    let soma = 0;
+    for (let i = 0; i < qs.length; i++) {
+      const q = qs[i];
+      if (!['multipla','descritiva','audio'].includes(q.tipo)) { return res.status(400).json({ erro: 'Questao ' + (i+1) + ': tipo invalido.' }); }
+      if (!(q.enunciado||'').trim()) { return res.status(400).json({ erro: 'Questao ' + (i+1) + ': informe o enunciado.' }); }
+      const pts = Number(q.pontos); if (!(pts > 0)) { return res.status(400).json({ erro: 'Questao ' + (i+1) + ': pontuacao invalida.' }); }
+      soma += pts;
+      if (q.tipo === 'multipla') {
+        const ops = Array.isArray(q.opcoes) ? q.opcoes.filter(o => (o && (o.texto||'').trim())) : [];
+        if (ops.length < 2) { return res.status(400).json({ erro: 'Questao ' + (i+1) + ': multipla escolha precisa de pelo menos 2 opcoes.' }); }
+        if (!(Number.isInteger(q.gabarito) && q.gabarito >= 0 && q.gabarito < ops.length)) { return res.status(400).json({ erro: 'Questao ' + (i+1) + ': marque a opcao correta (gabarito).' }); }
+      }
+    }
+    if (Math.abs(soma - Number(head.nota_maxima)) > 0.001) { return res.status(400).json({ erro: 'A soma das pontuacoes deve ser ' + Number(head.nota_maxima) + ' (atual: ' + soma + ').' }); }
+    await client.query('BEGIN');
+    await client.query('DELETE FROM prova_questoes WHERE prova_id = $1', [req.params.id]);
+    for (let i = 0; i < qs.length; i++) {
+      const q = qs[i], isMc = q.tipo === 'multipla';
+      const ops = isMc ? q.opcoes.filter(o => (o && (o.texto||'').trim())).map(o => ({ texto: String(o.texto).trim() })) : null;
+      await client.query(
+        `INSERT INTO prova_questoes (prova_id, ordem, tipo, enunciado, pontos, opcoes, gabarito)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [req.params.id, i+1, q.tipo, String(q.enunciado).trim(), Number(q.pontos), ops ? JSON.stringify(ops) : null, isMc ? Number(q.gabarito) : null]);
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, total: qs.length, soma });
+  } catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.error('Erro salvar questoes:', e); res.status(500).json({ erro: 'Erro ao salvar as questoes.' }); }
+  finally { client.release(); }
+});
+
+app.post('/professor/provas-recuperacao/:id/alunos', autenticar, somenteProfessor, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) { return res.status(404).json({ erro: 'Prova nao encontrada.' }); }
+    if (!await podeTurma(req, turma)) { return res.status(403).json({ erro: 'Sem acesso a esta prova.' }); }
+    const head = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (head.status !== 'rascunho') { return res.status(400).json({ erro: 'A prova ja foi liberada; a selecao nao pode mudar.' }); }
+    const ids = Array.isArray(req.body.matricula_ids) ? req.body.matricula_ids.map(Number).filter(Boolean) : [];
+    const val = await pool.query(
+      `SELECT m.id AS matricula_id, m.aluno_id FROM matriculas m WHERE m.turma_id = $1 AND m.status='ativa' AND m.id = ANY($2::int[])`, [turma, ids]);
+    await client.query('BEGIN');
+    await client.query('DELETE FROM prova_alunos WHERE prova_id = $1', [req.params.id]);
+    for (const row of val.rows) {
+      await client.query(
+        `INSERT INTO prova_alunos (prova_id, matricula_id, aluno_id) VALUES ($1,$2,$3)
+         ON CONFLICT (prova_id, matricula_id) DO NOTHING`, [req.params.id, row.matricula_id, row.aluno_id]);
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, selecionados: val.rows.length });
+  } catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.error('Erro selecionar alunos:', e); res.status(500).json({ erro: 'Erro ao selecionar os alunos.' }); }
+  finally { client.release(); }
+});
+
+app.post('/professor/provas-recuperacao/:id/liberar', autenticar, somenteProfessor, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) { return res.status(404).json({ erro: 'Prova nao encontrada.' }); }
+    if (!await podeTurma(req, turma)) { return res.status(403).json({ erro: 'Sem acesso a esta prova.' }); }
+    const p = (await pool.query('SELECT * FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (p.status !== 'rascunho') { return res.status(400).json({ erro: 'A prova ja foi liberada.' }); }
+    const qn = (await pool.query('SELECT COUNT(*)::int c, COALESCE(SUM(pontos),0) s FROM prova_questoes WHERE prova_id=$1',[req.params.id])).rows[0];
+    if (qn.c < 1) { return res.status(400).json({ erro: 'Inclua as questoes antes de liberar.' }); }
+    if (Math.abs(Number(qn.s) - Number(p.nota_maxima)) > 0.001) { return res.status(400).json({ erro: 'A soma das pontuacoes deve ser ' + Number(p.nota_maxima) + '.' }); }
+    const an = (await pool.query('SELECT COUNT(*)::int c FROM prova_alunos WHERE prova_id=$1',[req.params.id])).rows[0];
+    if (an.c < 1) { return res.status(400).json({ erro: 'Selecione ao menos um aluno.' }); }
+    await client.query('BEGIN');
+    let avId = p.avaliacao_id;
+    if (!avId) {
+      let peso = 1;
+      if (p.substitui_avaliacao_id) { const pv = await client.query('SELECT peso FROM avaliacoes WHERE id=$1',[p.substitui_avaliacao_id]); if (pv.rows.length) peso = Number(pv.rows[0].peso)||1; }
+      const ins = await client.query(
+        `INSERT INTO avaliacoes (turma_id, nome, peso, data, bimestre, substitui_avaliacao_id)
+         VALUES ($1,$2,$3,CURRENT_DATE,$4,$5) RETURNING id`,
+        [turma, p.titulo, peso, p.bimestre, p.substitui_avaliacao_id]);
+      avId = ins.rows[0].id;
+    }
+    await client.query(`UPDATE provas_recuperacao SET status='liberada', avaliacao_id=$2, liberada_em=NOW() WHERE id=$1`, [req.params.id, avId]);
+    await client.query('COMMIT');
+    res.json({ ok: true, avaliacao_id: avId });
+  } catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.error('Erro liberar prova:', e); res.status(500).json({ erro: 'Erro ao liberar a prova.' }); }
+  finally { client.release(); }
+});
+
+app.get('/professor/provas-recuperacao/:id/respostas', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const alunos = (await pool.query(
+      `SELECT pa.aluno_id, pa.matricula_id, pa.status, pa.nota_final, a.nome, a.codigo
+       FROM prova_alunos pa JOIN alunos a ON a.id = pa.aluno_id WHERE pa.prova_id=$1 ORDER BY a.nome`, [req.params.id])).rows;
+    const respostas = (await pool.query(
+      `SELECT id, questao_id, aluno_id, resposta_texto, opcao_escolhida, (audio_base64 IS NOT NULL) AS tem_audio, pontos_obtidos, corrigida
+       FROM prova_respostas WHERE prova_id=$1`, [req.params.id])).rows;
+    const questoes = (await pool.query('SELECT id, ordem, tipo, enunciado, pontos, opcoes, gabarito FROM prova_questoes WHERE prova_id=$1 ORDER BY ordem',[req.params.id])).rows;
+    res.json({ alunos, questoes, respostas });
+  } catch(e){ console.error('Erro respostas prova:', e); res.status(500).json({ erro: 'Erro ao carregar respostas.' }); }
+});
+
+app.get('/professor/prova-respostas/:rid/audio', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const r = (await pool.query('SELECT audio_base64, audio_mime, prova_id FROM prova_respostas WHERE id=$1',[req.params.rid])).rows[0];
+    if (!r || !r.audio_base64) return res.status(404).json({ erro: 'Sem audio.' });
+    const turma = await turmaDaProva(r.prova_id);
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso.' });
+    res.json({ audio_base64: r.audio_base64, audio_mime: r.audio_mime || 'audio/webm' });
+  } catch(e){ console.error('Erro audio resposta:', e); res.status(500).json({ erro: 'Erro ao carregar o audio.' }); }
+});
+
+app.post('/professor/provas-recuperacao/:id/corrigir', autenticar, somenteProfessor, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) { return res.status(404).json({ erro: 'Prova nao encontrada.' }); }
+    if (!await podeTurma(req, turma)) { return res.status(403).json({ erro: 'Sem acesso a esta prova.' }); }
+    const p = (await pool.query('SELECT * FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (p.status === 'rascunho' || !p.avaliacao_id) { return res.status(400).json({ erro: 'Libere a prova antes de corrigir.' }); }
+    const alunoId = Number(req.body.aluno_id);
+    const pa = (await pool.query('SELECT * FROM prova_alunos WHERE prova_id=$1 AND aluno_id=$2',[req.params.id, alunoId])).rows[0];
+    if (!pa) { return res.status(404).json({ erro: 'Aluno nao esta nesta prova.' }); }
+    if (pa.status === 'pendente') { return res.status(400).json({ erro: 'O aluno ainda nao respondeu.' }); }
+    const pontosMap = (req.body.pontos && typeof req.body.pontos === 'object') ? req.body.pontos : {};
+    const questoes = (await pool.query('SELECT id, pontos FROM prova_questoes WHERE prova_id=$1',[req.params.id])).rows;
+    const maxById = {}; questoes.forEach(q => maxById[q.id] = Number(q.pontos));
+    await client.query('BEGIN');
+    for (const qid of Object.keys(pontosMap)) {
+      if (!(qid in maxById)) continue;
+      let pts = Number(pontosMap[qid]); if (!(pts >= 0)) pts = 0; if (pts > maxById[qid]) pts = maxById[qid];
+      await client.query('UPDATE prova_respostas SET pontos_obtidos=$1, corrigida=TRUE WHERE prova_id=$2 AND questao_id=$3 AND aluno_id=$4',[pts, req.params.id, qid, alunoId]);
+    }
+    const sumr = (await client.query('SELECT COALESCE(SUM(pontos_obtidos),0) s FROM prova_respostas WHERE prova_id=$1 AND aluno_id=$2',[req.params.id, alunoId])).rows[0];
+    const nota = Math.min(Number(p.nota_maxima), Number(sumr.s));
+    await client.query(`UPDATE prova_alunos SET status='corrigida', nota_final=$1, corrigida_em=NOW() WHERE prova_id=$2 AND aluno_id=$3`,[nota, req.params.id, alunoId]);
+    await client.query(
+      `INSERT INTO notas (avaliacao_id, matricula_id, nota, manual, lancada_por, lancada_em)
+       VALUES ($1,$2,$3,TRUE,$4,NOW())
+       ON CONFLICT (avaliacao_id, matricula_id) DO UPDATE SET nota=EXCLUDED.nota, manual=TRUE, lancada_por=EXCLUDED.lancada_por, lancada_em=NOW()`,
+      [p.avaliacao_id, pa.matricula_id, nota, req.usuario.id || null]);
+    await client.query('COMMIT');
+    res.json({ ok: true, nota_final: nota });
+  } catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.error('Erro corrigir prova:', e); res.status(500).json({ erro: 'Erro ao corrigir.' }); }
+  finally { client.release(); }
+});
+
+// ---------- Portal dos Pais ----------
+app.get('/publico/portal/aluno/:id/provas-recuperacao', autenticarResponsavel, async (req, res) => {
+  try {
+    const alunoId = Number(req.params.id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) return res.status(403).json({ erro: 'Acesso negado a este aluno.' });
+    const r = await pool.query(
+      `SELECT p.id, p.titulo, p.status AS prova_status, pa.status AS aluno_status, pa.nota_final, p.nota_maxima
+       FROM prova_alunos pa JOIN provas_recuperacao p ON p.id = pa.prova_id
+       WHERE pa.aluno_id = $1 AND p.status IN ('liberada','encerrada') ORDER BY p.criado_em DESC`, [alunoId]);
+    res.json(r.rows);
+  } catch(e){ console.error('Erro provas aluno:', e); res.status(500).json({ erro: 'Erro ao carregar as provas.' }); }
+});
+
+app.get('/publico/portal/provas-recuperacao/:id', autenticarResponsavel, async (req, res) => {
+  try {
+    const alunoId = Number(req.query.aluno_id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) return res.status(403).json({ erro: 'Acesso negado.' });
+    const pa = (await pool.query('SELECT status FROM prova_alunos WHERE prova_id=$1 AND aluno_id=$2',[req.params.id, alunoId])).rows[0];
+    if (!pa) return res.status(403).json({ erro: 'Esta prova nao foi liberada para voce.' });
+    const p = (await pool.query('SELECT id, titulo, status, nota_maxima FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!p || p.status === 'rascunho') return res.status(404).json({ erro: 'Prova indisponivel.' });
+    const questoes = (await pool.query('SELECT id, ordem, tipo, enunciado, pontos, opcoes FROM prova_questoes WHERE prova_id=$1 ORDER BY ordem',[req.params.id])).rows;
+    res.json({ prova: p, aluno_status: pa.status, questoes });
+  } catch(e){ console.error('Erro abrir prova aluno:', e); res.status(500).json({ erro: 'Erro ao abrir a prova.' }); }
+});
+
+app.post('/publico/portal/provas-recuperacao/:id/responder', autenticarResponsavel, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const alunoId = Number(req.body.aluno_id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) { return res.status(403).json({ erro: 'Acesso negado.' }); }
+    const p = (await pool.query('SELECT id, status, nota_maxima FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!p || p.status !== 'liberada') { return res.status(400).json({ erro: 'Prova nao esta disponivel para resposta.' }); }
+    const pa = (await pool.query('SELECT status FROM prova_alunos WHERE prova_id=$1 AND aluno_id=$2',[req.params.id, alunoId])).rows[0];
+    if (!pa) { return res.status(403).json({ erro: 'Esta prova nao foi liberada para voce.' }); }
+    if (pa.status !== 'pendente') { return res.status(400).json({ erro: 'Voce ja respondeu a esta prova.' }); }
+    const questoes = (await pool.query('SELECT id, tipo, pontos, gabarito FROM prova_questoes WHERE prova_id=$1',[req.params.id])).rows;
+    const qById = {}; questoes.forEach(q => qById[q.id] = q);
+    const respostas = Array.isArray(req.body.respostas) ? req.body.respostas : [];
+    await client.query('BEGIN');
+    for (const rsp of respostas) {
+      const q = qById[Number(rsp.questao_id)]; if (!q) continue;
+      let texto = null, opc = null, aud = null, amime = null, pontos = null, corr = false;
+      if (q.tipo === 'multipla') {
+        opc = Number.isInteger(rsp.opcao_escolhida) ? rsp.opcao_escolhida : null;
+        pontos = (opc != null && opc === q.gabarito) ? Number(q.pontos) : 0; corr = true;
+      } else if (q.tipo === 'descritiva') {
+        texto = (rsp.resposta_texto || '').toString().slice(0, 8000);
+      } else if (q.tipo === 'audio') {
+        aud = (rsp.audio_base64 || '').toString();
+        amime = (rsp.audio_mime || 'audio/webm').toString();
+        if (aud) { if (aud.length > PROVA_AUDIO_MAX) { await client.query('ROLLBACK'); return res.status(413).json({ erro: 'Audio muito longo. Grave uma resposta mais curta.' }); } if (!PROVA_MIMES_AUDIO[amime]) amime = 'audio/webm'; }
+        else aud = null;
+      }
+      await client.query(
+        `INSERT INTO prova_respostas (prova_id, questao_id, aluno_id, resposta_texto, opcao_escolhida, audio_base64, audio_mime, pontos_obtidos, corrigida)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (questao_id, aluno_id) DO UPDATE SET resposta_texto=EXCLUDED.resposta_texto, opcao_escolhida=EXCLUDED.opcao_escolhida, audio_base64=COALESCE(EXCLUDED.audio_base64, prova_respostas.audio_base64), audio_mime=EXCLUDED.audio_mime, pontos_obtidos=EXCLUDED.pontos_obtidos, corrigida=EXCLUDED.corrigida`,
+        [req.params.id, q.id, alunoId, texto, opc, aud, amime, pontos, corr]);
+    }
+    await client.query(`UPDATE prova_alunos SET status='respondida', respondida_em=NOW() WHERE prova_id=$1 AND aluno_id=$2`, [req.params.id, alunoId]);
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.error('Erro responder prova:', e); res.status(500).json({ erro: 'Erro ao enviar as respostas.' }); }
+  finally { client.release(); }
+});
+
 app.get('/professor/turmas/:id/english-conclusao', autenticar, somenteProfessor, async (req, res) => {
   try {
     if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma não vinculada ao seu cadastro.' });
@@ -5063,16 +5418,24 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
     const mat = await matriculaAtivaDoAluno(alunoId);
     if (!mat) return res.json({ turma: null, itens: [], media: null });
     const r = await pool.query(
-      `SELECT av.id, av.nome, av.peso, av.data, av.bimestre, n.nota
+      `SELECT av.id, av.nome, av.peso, av.data, av.bimestre, av.substitui_avaliacao_id, n.nota
        FROM avaliacoes av
        LEFT JOIN notas n ON n.avaliacao_id = av.id AND n.matricula_id = $2
        WHERE av.turma_id = $1
        ORDER BY av.bimestre NULLS FIRST, av.data NULLS LAST, av.id`, [mat.turma_id, mat.matricula_id]);
     const mediaBim = (bim) => {
-      const com = r.rows.filter(x => (x.bimestre || 1) === bim && x.nota !== null);
+      const linhas = r.rows.filter(x => (x.bimestre || 1) === bim);
+      // nota da recuperacao substitui a avaliacao-alvo no calculo da media
+      const subNota = {};
+      linhas.forEach(x => { if (x.substitui_avaliacao_id != null && x.nota != null) subNota[x.substitui_avaliacao_id] = Number(x.nota); });
+      const com = [];
+      linhas.filter(x => x.substitui_avaliacao_id == null).forEach(x => {
+        const nota = (subNota[x.id] != null) ? subNota[x.id] : x.nota;
+        if (nota != null) com.push({ nota: Number(nota), peso: Number(x.peso || 1) });
+      });
       if (!com.length) return null;
-      const sp = com.reduce((s, x) => s + Number(x.peso || 1), 0);
-      const so = com.reduce((s, x) => s + Number(x.nota) * Number(x.peso || 1), 0);
+      const sp = com.reduce((s, t) => s + t.peso, 0);
+      const so = com.reduce((s, t) => s + t.nota * t.peso, 0);
       return sp > 0 ? Number((so / sp).toFixed(2)) : null;
     };
     const medias = { 1: mediaBim(1), 2: mediaBim(2) };
@@ -5084,10 +5447,12 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
       const pct = await computeDesempenhoPct(alunoId);
       if (pct != null) notaParcial = Math.min(10, Math.round(pct) / 10);
     }
-    const itens = r.rows.map(x => {
-      const auto = isDesemp(x.nome);
-      return { ...x, auto, parcial: (auto && x.nota == null) ? notaParcial : null };
-    });
+    const itens = r.rows
+      .filter(x => !(x.substitui_avaliacao_id != null && x.nota == null)) // esconde a linha de recuperacao de quem nao fez
+      .map(x => {
+        const auto = isDesemp(x.nome);
+        return { ...x, auto, parcial: (auto && x.nota == null) ? notaParcial : null };
+      });
     res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1] });
   } catch (e) { console.error('Erro portal notas:', e); res.status(500).json({ erro: 'Erro ao carregar as notas.' }); }
 });
@@ -7109,7 +7474,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.11 (Portal dos Pais: nota parcial de desempenho da plataforma no boletim, no lugar de "a corrigir")',
+      versao: '4.12 (Prova de Recuperacao/2a Chamada: professor cria e libera, aluno responde no Portal dos Pais, nota substitui no boletim)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
