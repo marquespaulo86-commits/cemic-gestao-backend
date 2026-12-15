@@ -3737,6 +3737,19 @@ app.get('/professor/provas-recuperacao/:id', autenticar, somenteProfessor, async
   } catch(e){ console.error('Erro detalhe prova:', e); res.status(500).json({ erro: 'Erro ao abrir a prova.' }); }
 });
 
+app.delete('/professor/provas-recuperacao/:id', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const head = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!head) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (head.status !== 'rascunho') return res.status(400).json({ erro: 'Prova ja liberada nao pode ser excluida.' });
+    await pool.query('DELETE FROM provas_recuperacao WHERE id=$1', [req.params.id]);
+    res.json({ ok: true });
+  } catch(e){ console.error('Erro excluir prova:', e); res.status(500).json({ erro: 'Erro ao excluir a prova.' }); }
+});
+
 app.put('/professor/provas-recuperacao/:id', autenticar, somenteProfessor, async (req, res) => {
   try {
     const turma = await turmaDaProva(req.params.id);
@@ -7542,7 +7555,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.13 (Prova de Recuperacao: editor questao-a-questao com autosave - add/editar/excluir questao avulsa; validacao estrutural movida para o liberar)',
+      versao: '4.13 (Prova de Recuperacao: editor questao-a-questao com autosave - add/editar/excluir questao avulsa; excluir prova em rascunho; validacao estrutural movida para o liberar)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
