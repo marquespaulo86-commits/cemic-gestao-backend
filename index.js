@@ -3793,6 +3793,63 @@ app.post('/professor/provas-recuperacao/:id/questoes', autenticar, somenteProfes
   finally { client.release(); }
 });
 
+app.post('/professor/provas-recuperacao/:id/questoes/add', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const head = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!head) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (head.status !== 'rascunho') return res.status(400).json({ erro: 'A prova ja foi liberada; nao pode ser editada.' });
+    const tipo = ['multipla','descritiva','audio'].includes(req.body.tipo) ? req.body.tipo : 'multipla';
+    const ord = (await pool.query('SELECT COALESCE(MAX(ordem),0)+1 AS n FROM prova_questoes WHERE prova_id=$1',[req.params.id])).rows[0].n;
+    const opcoes = tipo === 'multipla' ? JSON.stringify([{texto:''},{texto:''}]) : null;
+    const gab = tipo === 'multipla' ? 0 : null;
+    const r = await pool.query(
+      `INSERT INTO prova_questoes (prova_id, ordem, tipo, enunciado, pontos, opcoes, gabarito)
+       VALUES ($1,$2,$3,'',1,$4,$5) RETURNING id, ordem`, [req.params.id, ord, tipo, opcoes, gab]);
+    res.status(201).json(r.rows[0]);
+  } catch(e){ console.error('Erro add questao:', e); res.status(500).json({ erro: 'Erro ao adicionar a questao.' }); }
+});
+
+app.put('/professor/provas-recuperacao/:id/questoes/:qid', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const head = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!head) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (head.status !== 'rascunho') return res.status(400).json({ erro: 'A prova ja foi liberada; nao pode ser editada.' });
+    const tipo = ['multipla','descritiva','audio'].includes(req.body.tipo) ? req.body.tipo : 'descritiva';
+    const enunciado = (req.body.enunciado || '').toString().slice(0, 4000);
+    let pontos = Number(req.body.pontos); if (!(pontos >= 0)) pontos = 0;
+    let opcoes = null, gab = null;
+    if (tipo === 'multipla') {
+      const ops = Array.isArray(req.body.opcoes) ? req.body.opcoes.map(o => ({ texto: (o && o.texto != null ? String(o.texto) : '').slice(0, 500) })) : [];
+      opcoes = JSON.stringify(ops.length ? ops : [{texto:''},{texto:''}]);
+      gab = Number.isInteger(req.body.gabarito) ? req.body.gabarito : 0;
+    }
+    const upd = await pool.query(
+      `UPDATE prova_questoes SET tipo=$1, enunciado=$2, pontos=$3, opcoes=$4, gabarito=$5
+       WHERE id=$6 AND prova_id=$7 RETURNING id`, [tipo, enunciado, pontos, opcoes, gab, req.params.qid, req.params.id]);
+    if (!upd.rows.length) return res.status(404).json({ erro: 'Questao nao encontrada.' });
+    res.json({ ok: true });
+  } catch(e){ console.error('Erro editar questao:', e); res.status(500).json({ erro: 'Erro ao salvar a questao.' }); }
+});
+
+app.delete('/professor/provas-recuperacao/:id/questoes/:qid', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    const turma = await turmaDaProva(req.params.id);
+    if (turma == null) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (!await podeTurma(req, turma)) return res.status(403).json({ erro: 'Sem acesso a esta prova.' });
+    const head = (await pool.query('SELECT status FROM provas_recuperacao WHERE id=$1',[req.params.id])).rows[0];
+    if (!head) return res.status(404).json({ erro: 'Prova nao encontrada.' });
+    if (head.status !== 'rascunho') return res.status(400).json({ erro: 'A prova ja foi liberada; nao pode ser editada.' });
+    await pool.query('DELETE FROM prova_questoes WHERE id=$1 AND prova_id=$2', [req.params.qid, req.params.id]);
+    res.json({ ok: true });
+  } catch(e){ console.error('Erro excluir questao:', e); res.status(500).json({ erro: 'Erro ao excluir a questao.' }); }
+});
+
 app.post('/professor/provas-recuperacao/:id/alunos', autenticar, somenteProfessor, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -3830,6 +3887,17 @@ app.post('/professor/provas-recuperacao/:id/liberar', autenticar, somenteProfess
     if (Math.abs(Number(qn.s) - Number(p.nota_maxima)) > 0.001) { return res.status(400).json({ erro: 'A soma das pontuacoes deve ser ' + Number(p.nota_maxima) + '.' }); }
     const an = (await pool.query('SELECT COUNT(*)::int c FROM prova_alunos WHERE prova_id=$1',[req.params.id])).rows[0];
     if (an.c < 1) { return res.status(400).json({ erro: 'Selecione ao menos um aluno.' }); }
+    const qlist = (await pool.query('SELECT ordem, tipo, enunciado, pontos, opcoes, gabarito FROM prova_questoes WHERE prova_id=$1 ORDER BY ordem',[req.params.id])).rows;
+    for (const q of qlist) {
+      if (!(q.enunciado||'').trim()) { return res.status(400).json({ erro: 'Questao ' + q.ordem + ': informe o enunciado.' }); }
+      if (!(Number(q.pontos) > 0)) { return res.status(400).json({ erro: 'Questao ' + q.ordem + ': pontuacao invalida.' }); }
+      if (q.tipo === 'multipla') {
+        const ops = Array.isArray(q.opcoes) ? q.opcoes : [];
+        if (ops.length < 2) { return res.status(400).json({ erro: 'Questao ' + q.ordem + ': multipla precisa de ao menos 2 opcoes.' }); }
+        if (ops.some(o => !(o && (o.texto||'').trim()))) { return res.status(400).json({ erro: 'Questao ' + q.ordem + ': preencha todas as opcoes.' }); }
+        if (!(Number.isInteger(q.gabarito) && q.gabarito >= 0 && q.gabarito < ops.length)) { return res.status(400).json({ erro: 'Questao ' + q.ordem + ': marque a opcao correta.' }); }
+      }
+    }
     await client.query('BEGIN');
     let avId = p.avaliacao_id;
     if (!avId) {
@@ -7474,7 +7542,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.12 (Prova de Recuperacao/2a Chamada: professor cria e libera, aluno responde no Portal dos Pais, nota substitui no boletim)',
+      versao: '4.13 (Prova de Recuperacao: editor questao-a-questao com autosave - add/editar/excluir questao avulsa; validacao estrutural movida para o liberar)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
