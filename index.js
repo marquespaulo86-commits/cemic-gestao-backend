@@ -914,6 +914,15 @@ async function initDB() {
   await migrar('mat_notas_encerradas', `ALTER TABLE matriculas ADD COLUMN IF NOT EXISTS notas_encerradas_em TIMESTAMP`);
   await migrar('mat_resultado_recuperacao', `ALTER TABLE matriculas DROP CONSTRAINT IF EXISTS matriculas_resultado_check`);
   await migrar('mat_resultado_recuperacao2', `ALTER TABLE matriculas ADD CONSTRAINT matriculas_resultado_check CHECK (resultado IN ('aprovado','reprovado','recuperacao'))`);
+  await migrar('english_platform_vistos', `CREATE TABLE IF NOT EXISTS english_platform_vistos (
+    id SERIAL PRIMARY KEY,
+    professor_id INTEGER NOT NULL REFERENCES professores(id) ON DELETE CASCADE,
+    turma_id INTEGER NOT NULL REFERENCES turmas(id) ON DELETE CASCADE,
+    data DATE NOT NULL DEFAULT CURRENT_DATE,
+    criado_em TIMESTAMP DEFAULT NOW(),
+    UNIQUE (professor_id, turma_id, data)
+  )`);
+  await migrar('idx_ep_vistos', `CREATE INDEX IF NOT EXISTS idx_ep_vistos ON english_platform_vistos (turma_id, data)`);
   await migrar('idx_professor_horas_prof', `CREATE INDEX IF NOT EXISTS idx_professor_horas_prof ON professor_horas (professor_id, data)`);
   await migrar('idx_ep_prog_ativ', `CREATE INDEX IF NOT EXISTS idx_ep_prog_ativ ON english_platform_progresso (aluno_id, atividade_idx)`);
   await migrar('idx_ep_prog_atualizado', `CREATE INDEX IF NOT EXISTS idx_ep_prog_atualizado ON english_platform_progresso (atualizado_em)`);
@@ -4188,6 +4197,81 @@ app.get('/admin/acompanhamento-pedagogico', autenticar, somenteGestao, async (re
         ORDER BY COALESCE(p.nome, 'zzzz'), t.nome`, params);
     res.json({ turmas: r.rows });
   } catch (e) { console.error('Erro acompanhamento:', e); res.status(500).json({ erro: 'Erro ao carregar o acompanhamento pedagógico.' }); }
+});
+
+app.post('/professor/turmas/:id/english-visto', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma não vinculada ao seu cadastro.' });
+    const prof = req.usuario.referencia_id;
+    if (!prof) return res.status(400).json({ erro: 'Apenas professores registram o visto da English Platform.' });
+    await pool.query(
+      `INSERT INTO english_platform_vistos (professor_id, turma_id, data) VALUES ($1,$2,CURRENT_DATE)
+       ON CONFLICT (professor_id, turma_id, data) DO NOTHING`, [prof, req.params.id]);
+    res.json({ ok: true, data: new Date().toLocaleDateString('en-CA', { timeZone: 'America/Fortaleza' }) });
+  } catch (e) { console.error('Erro visto EP:', e); res.status(500).json({ erro: 'Erro ao registrar o visto.' }); }
+});
+
+// Relatório de DESEMPENHO por professor (uso do Portal, por semana letiva, em %). Só Gestão.
+app.get('/admin/relatorios/desempenho-professores', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const semestre = req.query.semestre ? String(req.query.semestre) : await getConfig('semestre_vigente', '2026.2');
+    const turno = req.query.turno ? String(req.query.turno) : null;
+    // N = semanas letivas decorridas (eventos "Aula%" do calendário até hoje)
+    const N = (await pool.query(
+      `SELECT COUNT(*)::int c FROM calendario WHERE semestre=$1 AND titulo ILIKE 'Aula%' AND data<=CURRENT_DATE`, [semestre])).rows[0].c;
+    // D = circulares direcionadas aos professores (publicadas)
+    const D = (await pool.query(
+      `SELECT COUNT(*)::int c FROM circulares WHERE publicada=TRUE AND destino IN ('professores','todos')`)).rows[0].c;
+    // professores ativos + usuário + circulares lidas
+    const profs = (await pool.query(
+      `SELECT p.id, p.nome AS professor_nome, u.id AS usuario_id,
+              (SELECT COUNT(*)::int FROM circular_leituras cl WHERE cl.usuario_id=u.id) AS circ_lidas
+         FROM professores p LEFT JOIN usuarios u ON u.referencia_id=p.id AND u.perfil='professor'
+        WHERE p.status='ativo' ORDER BY p.nome`)).rows;
+    // contadores por turma (filtra semestre/turno)
+    const turmas = (await pool.query(
+      `SELECT t.id AS turma_id, t.professor_id, t.nome AS turma_nome,
+         (SELECT COUNT(*)::int FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND a.conteudo IS NOT NULL AND btrim(a.conteudo)<>'') AS conteudo,
+         (SELECT COUNT(*)::int FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND EXISTS(SELECT 1 FROM frequencias f WHERE f.aula_id=a.id)) AS chamada,
+         (SELECT COUNT(DISTINCT date_trunc('week', atv.criado_em))::int FROM atividades atv WHERE atv.turma_id=t.id) AS ativ_sem,
+         (SELECT COUNT(DISTINCT date_trunc('week', av.criado_em))::int FROM avisos av WHERE av.turma_id=t.id) AS avisos_sem,
+         (SELECT COUNT(DISTINCT date_trunc('week', ev.data::timestamp))::int FROM english_platform_vistos ev WHERE ev.turma_id=t.id) AS ep_sem,
+         (SELECT COUNT(*)::int FROM avaliacoes a2 WHERE a2.turma_id=t.id) AS av_total,
+         (SELECT COUNT(*)::int FROM avaliacoes a2 WHERE a2.turma_id=t.id
+            AND (SELECT COUNT(*) FROM notas n WHERE n.avaliacao_id=a2.id) >= GREATEST((SELECT COUNT(*) FROM matriculas m WHERE m.turma_id=t.id AND m.status='ativa'),1)) AS av_completas
+         FROM turmas t
+        WHERE t.status<>'encerrada' AND t.professor_id IS NOT NULL
+          AND ($1::text IS NULL OR t.semestre=$1) AND ($2::text IS NULL OR t.turno=$2)`, [semestre, turno])).rows;
+
+    const porProf = {};
+    for (const t of turmas) {
+      const g = porProf[t.professor_id] || (porProf[t.professor_id] = { turmas:0, conteudo:0, chamada:0, ativ:0, avisos:0, ep:0, av_total:0, av_completas:0 });
+      g.turmas++;
+      const cap = x => Math.min(Number(x||0), N);
+      g.conteudo += cap(t.conteudo); g.chamada += cap(t.chamada);
+      g.ativ += cap(t.ativ_sem); g.avisos += cap(t.avisos_sem); g.ep += cap(t.ep_sem);
+      g.av_total += Number(t.av_total||0); g.av_completas += Number(t.av_completas||0);
+    }
+    const pct = (num, den) => den > 0 ? Math.round((num/den)*100) : null;
+    const professores = profs.map(p => {
+      const g = porProf[p.id] || { turmas:0 };
+      const base = N * (g.turmas||0); // denominador das dimensões semanais
+      const dim = {
+        conteudo: base>0 ? pct(g.conteudo, base) : null,
+        chamada: base>0 ? pct(g.chamada, base) : null,
+        atividades: base>0 ? pct(g.ativ, base) : null,
+        avisos: base>0 ? pct(g.avisos, base) : null,
+        english_platform: base>0 ? pct(g.ep, base) : null,
+        circulares: D>0 ? pct(Number(p.circ_lidas||0), D) : null,
+        notas: (g.av_total||0)>0 ? pct(g.av_completas, g.av_total) : null
+      };
+      const vals = Object.values(dim).filter(v => v != null);
+      const final = vals.length ? Math.round(vals.reduce((a,b)=>a+b,0)/vals.length) : null;
+      return { professor_id:p.id, professor_nome:p.professor_nome, turmas:g.turmas||0, dimensoes:dim, final };
+    }).filter(p => p.turmas > 0).sort((a,b)=> (b.final??-1)-(a.final??-1));
+
+    res.json({ semestre, semanas_letivas:N, circulares_total:D, professores, filtros:{semestre,turno} });
+  } catch (e) { console.error('Erro desempenho professores:', e); res.status(500).json({ erro: 'Erro ao gerar o relatório de desempenho.' }); }
 });
 
 app.get('/admin/relatorios/uso-professores', autenticar, somenteGestao, async (req, res) => {
@@ -8089,7 +8173,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.17 (Portal do Professor: encerrar lancamento de notas - Media Final = (M1+M2)/2, status Aprovado >=7 / Em recuperacao <7, publicado no boletim dos pais)',
+      versao: '4.18 (Relatorio de desempenho por professor: 7 dimensoes do Portal por semana letiva em %, visto da English Platform, so Gestao)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
