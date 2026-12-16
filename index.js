@@ -4321,7 +4321,6 @@ app.get('/admin/relatorios/desempenho-professores', autenticar, somenteGestao, a
         chamada: freqCham==null ? null : Math.round(freqCham * fPch * 100),
         atividades: base>0 ? Math.round(pct(g.ativ, base)*100) : null,
         avisos: base>0 ? Math.round(pct(g.avisos, base)*100) : null,
-        english_platform: base>0 ? Math.round(pct(g.ep, base)*100) : null,
         responsividade: p._resp,
         notas: (g.av_total||0)>0 ? Math.round(pct(g.av_completas, g.av_total)*100) : null
       };
@@ -8244,7 +8243,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.19 (Desempenho por professor v2: completude do conteudo, pontualidade (carimbo de data), responsividade a circulares por latencia, tendencia semanal e percentil)',
+      versao: '4.20 (Desempenho por professor: relatorio individual, tela enxuta, coluna English Platform removida da nota final por ser so prospectiva)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
