@@ -1008,6 +1008,7 @@ async function seedConfiguracoes() {
     ['rematricula_taxa_apos', JSON.stringify(270), 'Valor da taxa de rematrícula após a data de virada (R$)'],
     ['rematricula_taxa_virada', JSON.stringify('2027-01-09'), 'Até esta data (inclusive) a taxa é a normal; a partir do dia seguinte, a majorada'],
     ['rematricula_fique_ligado_url', JSON.stringify(''), 'URL do documento Fique Ligado 2027.1 (entregue após a confirmação do pagamento)'],
+    ['rematricula_fique_ligado_texto', JSON.stringify(''), 'Texto do documento Fique Ligado 2027.1 — gerado no Portal após a confirmação do pagamento (um parágrafo por linha)'],
     ['formas_pagamento', JSON.stringify(['PIX', 'DINHEIRO', 'CARTÃO DE CRÉDITO', 'CARTÃO DE DÉBITO', 'TRANSFERÊNCIA', 'MISTO']), 'Formas de pagamento aceitas'],
     ['pix_chave_aleatoria', JSON.stringify(''), 'Chave PIX aleatória exibida ao responsável para pagamento manual da mensalidade'],
     ['pix_qr_imagem', JSON.stringify(''), 'Imagem (data URL) do QR Code fixo do PIX exibido ao responsável'],
@@ -1207,7 +1208,13 @@ async function alunosDoResponsavel(respId) {
             COALESCE(ep.status, 'nenhum') AS english_platform_status
      FROM aluno_responsavel ar
      JOIN alunos a ON a.id = ar.aluno_id
-     LEFT JOIN matriculas m ON m.aluno_id = a.id AND m.status = 'ativa'
+     LEFT JOIN LATERAL (
+       SELECT m.id, m.turma_id
+         FROM matriculas m JOIN turmas tt ON tt.id = m.turma_id
+        WHERE m.aluno_id = a.id AND m.status = 'ativa'
+        ORDER BY tt.semestre DESC, m.data_matricula DESC NULLS LAST, m.id DESC
+        LIMIT 1
+     ) m ON TRUE
      LEFT JOIN turmas t ON t.id = m.turma_id
      LEFT JOIN niveis n ON n.id = t.nivel_id
      LEFT JOIN cursos c ON c.id = n.curso_id
@@ -7680,7 +7687,8 @@ async function remConfig(){
     taxa: Number(await getConfig('rematricula_taxa', 240)) || 240,
     taxaApos: Number(await getConfig('rematricula_taxa_apos', 270)) || 270,
     virada: await getConfig('rematricula_taxa_virada', '2027-01-09'),
-    fiqueLigado: await getConfig('rematricula_fique_ligado_url', '')
+    fiqueLigado: await getConfig('rematricula_fique_ligado_url', ''),
+    fiqueLigadoTexto: await getConfig('rematricula_fique_ligado_texto', '')
   };
 }
 function remValorTaxa(cfg, hoje){ return (String(hoje) <= String(cfg.virada)) ? cfg.taxa : cfg.taxaApos; }
@@ -7955,7 +7963,7 @@ app.get('/publico/portal/aluno/:id/rematricula', autenticarResponsavel, async (r
                       vencimentos: ['10/02','10/03','10/04','10/05','10/06'], desconto_pontualidade: Number(await getConfig('desconto_pontualidade', 30)) || 30 },
       plataforma: { valor: Number(await getConfig('valor_plataforma', 35)) || 35, vencimento: '05/02/' + (st.cfg.semestre.split('.')[0]) },
       jaEfetivada: st.jaEfetivada,
-      documentos: st.jaEfetivada ? { recibo_codigo: linha.recibo_codigo, termo_codigo: linha.termo_codigo, fique_ligado_url: st.cfg.fiqueLigado, matricula_nova_id: linha.matricula_nova_id } : null
+      documentos: st.jaEfetivada ? { recibo_codigo: linha.recibo_codigo, termo_codigo: linha.termo_codigo, fique_ligado_url: st.cfg.fiqueLigado, fique_ligado_texto: st.cfg.fiqueLigadoTexto, matricula_nova_id: linha.matricula_nova_id, valor_taxa: linha.valor_taxa, pago_em: linha.pago_em } : null
     });
   } catch (e) { console.error('Erro status rematrícula (portal):', e); res.status(500).json({ erro: 'Erro ao consultar a rematrícula.' }); }
 });
