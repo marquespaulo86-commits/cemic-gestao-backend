@@ -923,6 +923,8 @@ async function initDB() {
     UNIQUE (professor_id, turma_id, data)
   )`);
   await migrar('idx_ep_vistos', `CREATE INDEX IF NOT EXISTS idx_ep_vistos ON english_platform_vistos (turma_id, data)`);
+  await migrar('aulas_criado_em', `ALTER TABLE aulas ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP`);
+  await migrar('frequencias_criado_em', `ALTER TABLE frequencias ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP`);
   await migrar('idx_professor_horas_prof', `CREATE INDEX IF NOT EXISTS idx_professor_horas_prof ON professor_horas (professor_id, data)`);
   await migrar('idx_ep_prog_ativ', `CREATE INDEX IF NOT EXISTS idx_ep_prog_ativ ON english_platform_progresso (aluno_id, atividade_idx)`);
   await migrar('idx_ep_prog_atualizado', `CREATE INDEX IF NOT EXISTS idx_ep_prog_atualizado ON english_platform_progresso (atualizado_em)`);
@@ -4212,27 +4214,34 @@ app.post('/professor/turmas/:id/english-visto', autenticar, somenteProfessor, as
 });
 
 // Relatório de DESEMPENHO por professor (uso do Portal, por semana letiva, em %). Só Gestão.
+// v2: completude do conteúdo, pontualidade (chamada/conteúdo, daqui pra frente), responsividade a
+// circulares (latência de leitura), tendência semanal e percentil frente à equipe.
 app.get('/admin/relatorios/desempenho-professores', autenticar, somenteGestao, async (req, res) => {
   try {
     const semestre = req.query.semestre ? String(req.query.semestre) : await getConfig('semestre_vigente', '2026.2');
     const turno = req.query.turno ? String(req.query.turno) : null;
-    // N = semanas letivas decorridas (eventos "Aula%" do calendário até hoje)
     const N = (await pool.query(
       `SELECT COUNT(*)::int c FROM calendario WHERE semestre=$1 AND titulo ILIKE 'Aula%' AND data<=CURRENT_DATE`, [semestre])).rows[0].c;
-    // D = circulares direcionadas aos professores (publicadas)
-    const D = (await pool.query(
-      `SELECT COUNT(*)::int c FROM circulares WHERE publicada=TRUE AND destino IN ('professores','todos')`)).rows[0].c;
-    // professores ativos + usuário + circulares lidas
     const profs = (await pool.query(
-      `SELECT p.id, p.nome AS professor_nome, u.id AS usuario_id,
-              (SELECT COUNT(*)::int FROM circular_leituras cl WHERE cl.usuario_id=u.id) AS circ_lidas
+      `SELECT p.id, p.nome AS professor_nome, u.id AS usuario_id
          FROM professores p LEFT JOIN usuarios u ON u.referencia_id=p.id AND u.perfil='professor'
         WHERE p.status='ativo' ORDER BY p.nome`)).rows;
-    // contadores por turma (filtra semestre/turno)
     const turmas = (await pool.query(
-      `SELECT t.id AS turma_id, t.professor_id, t.nome AS turma_nome,
+      `SELECT t.id AS turma_id, t.professor_id,
          (SELECT COUNT(*)::int FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND a.conteudo IS NOT NULL AND btrim(a.conteudo)<>'') AS conteudo,
          (SELECT COUNT(*)::int FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND EXISTS(SELECT 1 FROM frequencias f WHERE f.aula_id=a.id)) AS chamada,
+         (SELECT AVG((CASE WHEN a.objetivo IS NOT NULL AND btrim(a.objetivo)<>'' THEN 1 ELSE 0 END
+                    + CASE WHEN a.metodologia IS NOT NULL AND btrim(a.metodologia)<>'' THEN 1 ELSE 0 END
+                    + CASE WHEN a.avaliacao IS NOT NULL AND btrim(a.avaliacao)<>'' THEN 1 ELSE 0 END
+                    + CASE WHEN a.habilidades IS NOT NULL AND array_length(a.habilidades,1)>0 THEN 1 ELSE 0 END)::numeric/4)
+            FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND a.conteudo IS NOT NULL AND btrim(a.conteudo)<>'') AS completude,
+         (SELECT AVG(CASE WHEN a.criado_em IS NULL THEN NULL
+                     WHEN (a.criado_em::date - a.data) <= 2 THEN 1.0 WHEN (a.criado_em::date - a.data) <= 7 THEN 0.6 ELSE 0.3 END)
+            FROM aulas a WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND a.conteudo IS NOT NULL AND btrim(a.conteudo)<>'') AS pont_conteudo,
+         (SELECT AVG(CASE WHEN fc.ch IS NULL THEN NULL
+                     WHEN (fc.ch::date - a.data) <= 2 THEN 1.0 WHEN (fc.ch::date - a.data) <= 7 THEN 0.6 ELSE 0.3 END)
+            FROM aulas a LEFT JOIN LATERAL (SELECT MIN(f.criado_em) ch FROM frequencias f WHERE f.aula_id=a.id) fc ON TRUE
+           WHERE a.turma_id=t.id AND a.data<=CURRENT_DATE AND EXISTS(SELECT 1 FROM frequencias f WHERE f.aula_id=a.id)) AS pont_chamada,
          (SELECT COUNT(DISTINCT date_trunc('week', atv.criado_em))::int FROM atividades atv WHERE atv.turma_id=t.id) AS ativ_sem,
          (SELECT COUNT(DISTINCT date_trunc('week', av.criado_em))::int FROM avisos av WHERE av.turma_id=t.id) AS avisos_sem,
          (SELECT COUNT(DISTINCT date_trunc('week', ev.data::timestamp))::int FROM english_platform_vistos ev WHERE ev.turma_id=t.id) AS ep_sem,
@@ -4245,32 +4254,86 @@ app.get('/admin/relatorios/desempenho-professores', autenticar, somenteGestao, a
 
     const porProf = {};
     for (const t of turmas) {
-      const g = porProf[t.professor_id] || (porProf[t.professor_id] = { turmas:0, conteudo:0, chamada:0, ativ:0, avisos:0, ep:0, av_total:0, av_completas:0 });
+      const g = porProf[t.professor_id] || (porProf[t.professor_id] = { turmas:0, conteudo:0, chamada:0, ativ:0, avisos:0, ep:0, av_total:0, av_completas:0, comp:[], pc:[], pch:[] });
       g.turmas++;
       const cap = x => Math.min(Number(x||0), N);
       g.conteudo += cap(t.conteudo); g.chamada += cap(t.chamada);
       g.ativ += cap(t.ativ_sem); g.avisos += cap(t.avisos_sem); g.ep += cap(t.ep_sem);
       g.av_total += Number(t.av_total||0); g.av_completas += Number(t.av_completas||0);
+      if (t.completude != null) g.comp.push(Number(t.completude));
+      if (t.pont_conteudo != null) g.pc.push(Number(t.pont_conteudo));
+      if (t.pont_chamada != null) g.pch.push(Number(t.pont_chamada));
     }
-    const pct = (num, den) => den > 0 ? Math.round((num/den)*100) : null;
+    const media = arr => arr.length ? arr.reduce((a,b)=>a+b,0)/arr.length : null;
+    const pct = (num, den) => den > 0 ? (num/den) : null;
+
+    // responsividade (latência de leitura das circulares) e tendência semanal — por professor
+    for (const p of profs) {
+      // responsividade
+      let resp = null;
+      if (p.usuario_id) {
+        const circ = (await pool.query(
+          `SELECT c.criada_em, cl.lida_em FROM circulares c
+             LEFT JOIN circular_leituras cl ON cl.circular_id=c.id AND cl.usuario_id=$1
+            WHERE c.publicada=TRUE AND c.destino IN ('professores','todos')`, [p.usuario_id])).rows;
+        if (circ.length) {
+          const scores = circ.map(c => {
+            if (!c.lida_em) return 0;
+            const hrs = (new Date(c.lida_em) - new Date(c.criada_em)) / 3600000;
+            return hrs <= 48 ? 100 : (hrs <= 168 ? 70 : 40);
+          });
+          resp = Math.round(scores.reduce((a,b)=>a+b,0)/scores.length);
+        }
+      }
+      p._resp = resp;
+      // tendência semanal (conteúdo + chamada) nas semanas letivas
+      const wk = (await pool.query(
+        `SELECT date_trunc('week', a.data) AS w,
+                BOOL_OR(a.conteudo IS NOT NULL AND btrim(a.conteudo)<>'') AS cont,
+                BOOL_OR(EXISTS(SELECT 1 FROM frequencias f WHERE f.aula_id=a.id)) AS cham
+           FROM aulas a JOIN turmas t ON t.id=a.turma_id
+          WHERE t.professor_id=$1 AND a.data<=CURRENT_DATE AND t.status<>'encerrada'
+            AND ($2::text IS NULL OR t.semestre=$2) AND ($3::text IS NULL OR t.turno=$3)
+          GROUP BY w ORDER BY w`, [p.id, semestre, turno])).rows;
+      p._tend = wk.map(r => Math.round(((r.cont?0.5:0)+(r.cham?0.5:0))*100));
+    }
+
     const professores = profs.map(p => {
       const g = porProf[p.id] || { turmas:0 };
-      const base = N * (g.turmas||0); // denominador das dimensões semanais
+      const base = N * (g.turmas||0);
+      const freqCont = base>0 ? pct(g.conteudo, base) : null;
+      const freqCham = base>0 ? pct(g.chamada, base) : null;
+      const comp = media(g.comp||[]);            // 0..1 completude média
+      const pc = media(g.pc||[]);                // 0..1 pontualidade conteúdo (null se sem carimbo)
+      const pch = media(g.pch||[]);              // 0..1 pontualidade chamada
+      const fComp = comp==null ? 1 : (0.8 + 0.2*comp);
+      const fPc = pc==null ? 1 : (0.8 + 0.2*pc);
+      const fPch = pch==null ? 1 : (0.8 + 0.2*pch);
       const dim = {
-        conteudo: base>0 ? pct(g.conteudo, base) : null,
-        chamada: base>0 ? pct(g.chamada, base) : null,
-        atividades: base>0 ? pct(g.ativ, base) : null,
-        avisos: base>0 ? pct(g.avisos, base) : null,
-        english_platform: base>0 ? pct(g.ep, base) : null,
-        circulares: D>0 ? pct(Number(p.circ_lidas||0), D) : null,
-        notas: (g.av_total||0)>0 ? pct(g.av_completas, g.av_total) : null
+        conteudo: freqCont==null ? null : Math.round(freqCont * fComp * fPc * 100),
+        chamada: freqCham==null ? null : Math.round(freqCham * fPch * 100),
+        atividades: base>0 ? Math.round(pct(g.ativ, base)*100) : null,
+        avisos: base>0 ? Math.round(pct(g.avisos, base)*100) : null,
+        english_platform: base>0 ? Math.round(pct(g.ep, base)*100) : null,
+        responsividade: p._resp,
+        notas: (g.av_total||0)>0 ? Math.round(pct(g.av_completas, g.av_total)*100) : null
       };
       const vals = Object.values(dim).filter(v => v != null);
       const final = vals.length ? Math.round(vals.reduce((a,b)=>a+b,0)/vals.length) : null;
-      return { professor_id:p.id, professor_nome:p.professor_nome, turmas:g.turmas||0, dimensoes:dim, final };
-    }).filter(p => p.turmas > 0).sort((a,b)=> (b.final??-1)-(a.final??-1));
+      return { professor_id:p.id, professor_nome:p.professor_nome, turmas:g.turmas||0, dimensoes:dim, final,
+               completude: comp==null?null:Math.round(comp*100), tendencia:p._tend||[] };
+    }).filter(p => p.turmas > 0);
 
-    res.json({ semestre, semanas_letivas:N, circulares_total:D, professores, filtros:{semestre,turno} });
+    // percentil frente à equipe (sobre a nota final)
+    const finais = professores.filter(p=>p.final!=null).map(p=>p.final).sort((a,b)=>a-b);
+    professores.forEach(p => {
+      if (p.final==null || finais.length<2) { p.percentil = null; return; }
+      const abaixo = finais.filter(v => v < p.final).length;
+      p.percentil = Math.round((abaixo/(finais.length-1))*100);
+    });
+    professores.sort((a,b)=> (b.final??-1)-(a.final??-1));
+
+    res.json({ semestre, semanas_letivas:N, professores, filtros:{semestre,turno} });
   } catch (e) { console.error('Erro desempenho professores:', e); res.status(500).json({ erro: 'Erro ao gerar o relatório de desempenho.' }); }
 });
 
@@ -4769,8 +4832,8 @@ app.post('/professor/turmas/:id/aulas', autenticar, somenteProfessor, async (req
     const habilidades = Array.isArray(req.body.habilidades) ? req.body.habilidades.filter(x => HAB.includes(x)) : [];
     const prof = escopoProfessor(req);
     const r = await pool.query(
-      `INSERT INTO aulas (turma_id, data, conteudo, professor_id, objetivo, metodologia, avaliacao, habilidades)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      `INSERT INTO aulas (turma_id, data, conteudo, professor_id, objetivo, metodologia, avaliacao, habilidades, criado_em)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW()) RETURNING id`,
       [req.params.id, data, conteudo, prof, objetivo, metodologia, avaliacao, habilidades]);
     res.status(201).json({ id: r.rows[0].id });
   } catch (e) { console.error('Erro POST aula:', e); res.status(500).json({ erro: 'Erro ao registrar a aula.' }); }
@@ -4839,9 +4902,9 @@ app.post('/professor/aulas/:id/chamada', autenticar, somenteProfessor, async (re
     await client.query('BEGIN');
     if (lista.length) {
       const vals = [], params = [];
-      lista.forEach((p, i) => { const base = i * 4; vals.push(`($${base+1},$${base+2},$${base+3},$${base+4})`); params.push(req.params.id, Number(p.matricula_id), p.presente !== false, (p.justificativa || '').trim() || null); });
+      lista.forEach((p, i) => { const base = i * 4; vals.push(`($${base+1},$${base+2},$${base+3},$${base+4},NOW())`); params.push(req.params.id, Number(p.matricula_id), p.presente !== false, (p.justificativa || '').trim() || null); });
       await client.query(
-        `INSERT INTO frequencias (aula_id, matricula_id, presente, justificativa)
+        `INSERT INTO frequencias (aula_id, matricula_id, presente, justificativa, criado_em)
          VALUES ${vals.join(',')}
          ON CONFLICT (aula_id, matricula_id)
          DO UPDATE SET presente = EXCLUDED.presente, justificativa = EXCLUDED.justificativa`, params);
@@ -8173,7 +8236,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.18 (Relatorio de desempenho por professor: 7 dimensoes do Portal por semana letiva em %, visto da English Platform, so Gestao)',
+      versao: '4.19 (Desempenho por professor v2: completude do conteudo, pontualidade (carimbo de data), responsividade a circulares por latencia, tendencia semanal e percentil)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
