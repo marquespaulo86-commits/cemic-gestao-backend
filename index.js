@@ -875,6 +875,42 @@ async function initDB() {
   await migrar('idx_cr_matricula', `CREATE INDEX IF NOT EXISTS idx_cr_matricula ON contas_receber (matricula_id)`);
   await migrar('idx_cr_status_venc', `CREATE INDEX IF NOT EXISTS idx_cr_status_venc ON contas_receber (status, vencimento)`);
   await migrar('idx_cr_competencia', `CREATE INDEX IF NOT EXISTS idx_cr_competencia ON contas_receber (competencia)`);
+  await migrar('rematriculas_2027', `CREATE TABLE IF NOT EXISTS rematriculas_2027 (
+    id SERIAL PRIMARY KEY,
+    aluno_id INTEGER NOT NULL REFERENCES alunos(id) ON DELETE CASCADE,
+    matricula_origem_id INTEGER REFERENCES matriculas(id) ON DELETE SET NULL,
+    semestre TEXT NOT NULL DEFAULT '2027.1',
+    turma_destino_id INTEGER REFERENCES turmas(id) ON DELETE SET NULL,
+    autorizacao_manual BOOLEAN NOT NULL DEFAULT FALSE,
+    autorizado_por INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+    autorizado_em TIMESTAMP,
+    aceite_termo BOOLEAN NOT NULL DEFAULT FALSE,
+    aceite_em TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'pendente' CHECK (status IN ('pendente','pago','efetivada','cancelada')),
+    valor_taxa NUMERIC(10,2),
+    matricula_nova_id INTEGER REFERENCES matriculas(id) ON DELETE SET NULL,
+    taxa_conta_id INTEGER REFERENCES contas_receber(id) ON DELETE SET NULL,
+    recibo_codigo TEXT,
+    termo_codigo TEXT,
+    pago_em TIMESTAMP,
+    efetivada_em TIMESTAMP,
+    criado_em TIMESTAMP DEFAULT NOW(),
+    UNIQUE (aluno_id, semestre)
+  )`);
+  await migrar('rematricula_pagamentos', `CREATE TABLE IF NOT EXISTS rematricula_pagamentos (
+    id SERIAL PRIMARY KEY,
+    txid TEXT UNIQUE NOT NULL,
+    rematricula_id INTEGER NOT NULL REFERENCES rematriculas_2027(id) ON DELETE CASCADE,
+    valor NUMERIC(10,2) NOT NULL,
+    copia_cola TEXT,
+    status TEXT NOT NULL DEFAULT 'ATIVA' CHECK (status IN ('ATIVA','CONCLUIDA')),
+    expira_em TIMESTAMP,
+    pago_em TIMESTAMP,
+    criado_em TIMESTAMP DEFAULT NOW()
+  )`);
+  await migrar('idx_rem_aluno', `CREATE INDEX IF NOT EXISTS idx_rem_aluno ON rematriculas_2027 (aluno_id, semestre)`);
+  await migrar('idx_rem_pag_txid', `CREATE INDEX IF NOT EXISTS idx_rem_pag_txid ON rematricula_pagamentos (txid)`);
+  await migrar('turmas_gerada_de', `ALTER TABLE turmas ADD COLUMN IF NOT EXISTS gerada_de_turma_id INTEGER REFERENCES turmas(id) ON DELETE SET NULL`);
   await migrar('idx_professor_horas_prof', `CREATE INDEX IF NOT EXISTS idx_professor_horas_prof ON professor_horas (professor_id, data)`);
   await migrar('idx_ep_prog_ativ', `CREATE INDEX IF NOT EXISTS idx_ep_prog_ativ ON english_platform_progresso (aluno_id, atividade_idx)`);
   await migrar('idx_ep_prog_atualizado', `CREATE INDEX IF NOT EXISTS idx_ep_prog_atualizado ON english_platform_progresso (atualizado_em)`);
@@ -950,6 +986,14 @@ async function seedConfiguracoes() {
     ['multa_atraso', JSON.stringify({ ativa: false, multa_percentual: 2, juros_dia_percentual: 0.033 }), 'Multa e juros por atraso (aplicados quando ativa = true)'],
     ['descontos_disponiveis', JSON.stringify([25, 50, 100]), 'Percentuais de desconto disponíveis para Pagante Parcial (bolsista = 100)'],
     ['mensalidades', JSON.stringify({ 'Inglês': 0, 'Espanhol': 0 }), 'Valor da mensalidade integral por curso (R$) — definir antes das matrículas'],
+    ['rematricula_online_aberta', JSON.stringify(false), 'Rematrícula online 2027.1 — janela aberta (true/false)'],
+    ['rematricula_datas', JSON.stringify(['2026-12-30', '2027-01-07', '2027-01-08']), 'Datas (YYYY-MM-DD) em que a rematrícula online fica disponível; fora delas, só com autorização manual'],
+    ['rematricula_data_corte', JSON.stringify('2026-12-12'), 'Rematrícula online — quitado até esta data (vencimentos até aqui não podem estar em aberto)'],
+    ['rematricula_semestre', JSON.stringify('2027.1'), 'Semestre alvo da rematrícula online'],
+    ['rematricula_taxa', JSON.stringify(240), 'Valor da taxa de rematrícula até a data de virada (R$)'],
+    ['rematricula_taxa_apos', JSON.stringify(270), 'Valor da taxa de rematrícula após a data de virada (R$)'],
+    ['rematricula_taxa_virada', JSON.stringify('2027-01-09'), 'Até esta data (inclusive) a taxa é a normal; a partir do dia seguinte, a majorada'],
+    ['rematricula_fique_ligado_url', JSON.stringify(''), 'URL do documento Fique Ligado 2027.1 (entregue após a confirmação do pagamento)'],
     ['formas_pagamento', JSON.stringify(['PIX', 'DINHEIRO', 'CARTÃO DE CRÉDITO', 'CARTÃO DE DÉBITO', 'TRANSFERÊNCIA', 'MISTO']), 'Formas de pagamento aceitas'],
     ['pix_chave_aleatoria', JSON.stringify(''), 'Chave PIX aleatória exibida ao responsável para pagamento manual da mensalidade'],
     ['pix_qr_imagem', JSON.stringify(''), 'Imagem (data URL) do QR Code fixo do PIX exibido ao responsável'],
@@ -7410,6 +7454,11 @@ app.post('/publico/mp/webhook', async (req, res) => {
         const pay = await mpConsultarPagamento(String(id));
         if (pay && pay.status === 'approved') await marcarPagamentoEPPago(String(id));
       }
+      const exR = await pool.query(`SELECT txid FROM rematricula_pagamentos WHERE txid = $1 AND status <> 'CONCLUIDA'`, [String(id)]);
+      if (exR.rows.length) {
+        const payR = await mpConsultarPagamento(String(id));
+        if (payR && payR.status === 'approved') await confirmarRematriculaPaga(String(id));
+      }
     }
   } catch (e) { console.error('Erro webhook MP:', e); }
   res.status(200).json({ ok: true });
@@ -7425,6 +7474,446 @@ app.post('/admin/inter/webhook', autenticar, exigirPerfil('master'), async (req,
     await interHttp('PUT', `/pix/v2/webhook/${encodeURIComponent(INTER.chave)}`, { token, body: { webhookUrl: url } });
     res.json({ mensagem: 'Webhook registrado no Inter.', url });
   } catch (e) { console.error('Erro registrar webhook Inter:', e); res.status(500).json({ erro: 'Erro ao registrar webhook: ' + e.message }); }
+});
+
+
+/* ================= REMATRÍCULA ONLINE 2027.1 ================= */
+function remHoje(){ return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Fortaleza' }); }
+async function remConfig(){
+  return {
+    aberta: !!(await getConfig('rematricula_online_aberta', false)),
+    datas: (await getConfig('rematricula_datas', [])) || [],
+    corte: await getConfig('rematricula_data_corte', '2026-12-12'),
+    semestre: await getConfig('rematricula_semestre', '2027.1'),
+    taxa: Number(await getConfig('rematricula_taxa', 240)) || 240,
+    taxaApos: Number(await getConfig('rematricula_taxa_apos', 270)) || 270,
+    virada: await getConfig('rematricula_taxa_virada', '2027-01-09'),
+    fiqueLigado: await getConfig('rematricula_fique_ligado_url', '')
+  };
+}
+function remValorTaxa(cfg, hoje){ return (String(hoje) <= String(cfg.virada)) ? cfg.taxa : cfg.taxaApos; }
+async function remQuitado(alunoId, corte){
+  const r = await pool.query(
+    `SELECT COUNT(*)::int c FROM contas_receber WHERE aluno_id=$1 AND status IN ('pendente','atrasada') AND vencimento <= $2`,
+    [alunoId, corte]);
+  return r.rows[0].c === 0;
+}
+async function remMatriculaOrigem(alunoId){
+  const r = await pool.query(`SELECT id FROM matriculas WHERE aluno_id=$1 AND status='ativa' ORDER BY data_matricula DESC LIMIT 1`, [alunoId]);
+  return r.rows.length ? r.rows[0].id : null;
+}
+async function remTurmaInfo(turmaId){
+  const r = await pool.query(
+    `SELECT t.id, t.nome AS turma_nome, t.turno, t.semestre, t.capacidade, c.nome AS curso_nome, n.nome AS nivel_nome
+       FROM turmas t JOIN niveis n ON n.id=t.nivel_id JOIN cursos c ON c.id=n.curso_id WHERE t.id=$1`, [turmaId]);
+  return r.rows[0] || null;
+}
+async function remGerarCodigo(client){
+  for (let i=0;i<6;i++){
+    const codigo = 'CEMIC-' + crypto.randomBytes(2).toString('hex').toUpperCase() + '-' + crypto.randomBytes(2).toString('hex').toUpperCase();
+    const ex = await client.query(`SELECT 1 FROM rematriculas_online WHERE codigo=$1 UNION ALL SELECT 1 FROM declaracoes WHERE codigo=$1`, [codigo]);
+    if (!ex.rows.length) return codigo;
+  }
+  return 'CEMIC-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+// Regras de modalidade (espelha a matrícula): bolsista integral e IEMA/Especial não pagam mensalidade nem taxa.
+function remModalidade(modalidade){
+  const bolsista = modalidade === 'bolsista';
+  const isentoMensTaxa = modalidade === 'bolsista_iema' || modalidade === 'desconto_especial';
+  return { bolsista, isentoMensTaxa,
+    lancarMensalidades: !(bolsista || isentoMensTaxa),
+    taxaIsenta: bolsista || isentoMensTaxa,
+    lancarPlataforma: !bolsista };
+}
+// Monta o resumo de disponibilidade da rematrícula para um aluno
+async function remStatusAluno(alunoId){
+  const cfg = await remConfig();
+  const hoje = remHoje();
+  const linha = (await pool.query(`SELECT * FROM rematriculas_2027 WHERE aluno_id=$1 AND semestre=$2`, [alunoId, cfg.semestre])).rows[0] || null;
+  const quitado = await remQuitado(alunoId, cfg.corte);
+  const alunoMod = (await pool.query(`SELECT modalidade FROM alunos WHERE id=$1`, [alunoId])).rows[0] || {};
+  const mod = remModalidade(alunoMod.modalidade);
+  const manual = !!(linha && linha.autorizacao_manual);
+  const temDestino = !!(linha && linha.turma_destino_id);
+  const janelaData = (cfg.datas || []).includes(hoje);
+  const jaEfetivada = !!(linha && linha.status === 'efetivada');
+  let disponivel = false, motivo = '';
+  if (jaEfetivada) { motivo = 'Rematrícula já efetivada.'; }
+  else if (mod.taxaIsenta) { motivo = 'Aluno isento de taxa — a rematrícula é feita pela secretaria.'; }
+  else if (!cfg.aberta) { motivo = 'A rematrícula online não está aberta no momento.'; }
+  else if (!(janelaData || manual)) { motivo = 'Fora do período da rematrícula online. Procure a secretaria.'; }
+  else if (!(quitado || manual)) { motivo = 'Há parcelas em aberto até a data de corte. Regularize ou procure a secretaria.'; }
+  else if (!temDestino) { motivo = 'A turma de 2027.1 ainda não foi definida pela secretaria.'; }
+  else { disponivel = true; }
+  let destino = null;
+  if (temDestino) { const t = await remTurmaInfo(linha.turma_destino_id); if (t) destino = { turma: t.turma_nome, curso: t.curso_nome, nivel: t.nivel_nome, turno: t.turno, semestre: t.semestre }; }
+  return { cfg, hoje, linha, quitado, manual, temDestino, janelaData, jaEfetivada, disponivel, motivo, destino,
+           valor_taxa: mod.taxaIsenta ? 0 : remValorTaxa(cfg, hoje), isento: mod.taxaIsenta };
+}
+
+// EFETIVAÇÃO: cria matrícula 2027.1 + financeiro (5 mensalidades, Taxa da Plataforma, Taxa de Rematrícula paga) + recibo e termo.
+async function efetivarRematricula(remId, opts){
+  opts = opts || {};
+  const forma = opts.forma || 'PIX';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Reivindica a linha (atômico): só efetiva se ainda pendente/pago.
+    const cl = await client.query(
+      `UPDATE rematriculas_2027 SET status='efetivada', efetivada_em=NOW()
+         WHERE id=$1 AND status IN ('pendente','pago') RETURNING *`, [remId]);
+    if (!cl.rows.length) {
+      await client.query('ROLLBACK');
+      const ex = (await pool.query(`SELECT * FROM rematriculas_2027 WHERE id=$1`, [remId])).rows[0];
+      return ex || null; // já efetivada ou inexistente
+    }
+    const rem = cl.rows[0];
+    const cfg = await remConfig();
+    const anoBase = parseInt(String(rem.semestre || cfg.semestre).split('.')[0], 10) || 2027;
+    const diaVenc = Math.min(Number(await getConfig('dia_vencimento', 10)) || 10, 28);
+    const aluno = (await client.query(`SELECT * FROM alunos WHERE id=$1`, [rem.aluno_id])).rows[0];
+    const turma = (await client.query(
+      `SELECT t.id, t.nome AS turma_nome, t.turno, t.semestre, c.nome AS curso_nome, n.nome AS nivel_nome
+         FROM turmas t JOIN niveis n ON n.id=t.nivel_id JOIN cursos c ON c.id=n.curso_id WHERE t.id=$1`, [rem.turma_destino_id])).rows[0];
+    if (!aluno || !turma) { await client.query('ROLLBACK'); throw new Error('Aluno ou turma de destino não encontrados.'); }
+    const mod = remModalidade(aluno.modalidade);
+
+    // Matrícula nova (se ainda não existir ativa nessa turma)
+    let matriculaId = rem.matricula_nova_id;
+    const jaMat = (await client.query(`SELECT id FROM matriculas WHERE aluno_id=$1 AND turma_id=$2 AND status IN ('ativa','trancada')`, [aluno.id, turma.id])).rows[0];
+    const tabela = (await getConfig('mensalidades', {})) || {};
+    const valor = Number(tabela[turma.curso_nome] || 0);
+    if (mod.lancarMensalidades && !(valor > 0)) { await client.query('ROLLBACK'); throw new Error('Defina o valor da mensalidade do curso ' + turma.curso_nome + ' em Configurações antes de efetivar a rematrícula.'); }
+    const descontoAluno = Number(aluno.desconto_valor || 0);
+    const vDesc = +Math.min(descontoAluno, valor).toFixed(2);
+    const vFinal = +(valor - vDesc).toFixed(2);
+    if (jaMat) { matriculaId = jaMat.id; }
+    else {
+      const mIns = await client.query(
+        `INSERT INTO matriculas (aluno_id, turma_id, valor_mensalidade, desconto_aplicado) VALUES ($1,$2,$3,$4) RETURNING id`,
+        [aluno.id, turma.id, valor, vDesc]);
+      matriculaId = mIns.rows[0].id;
+      // 5 mensalidades do 1º semestre (fev–jun), dia 10 — só para quem paga mensalidade
+      if (mod.lancarMensalidades) for (const mes of [1,2,3,4,5]) {
+        const venc = new Date(anoBase, mes, diaVenc);
+        const comp = `${anoBase}-${String(mes+1).padStart(2,'0')}`;
+        await client.query(
+          `INSERT INTO contas_receber (aluno_id, matricula_id, descricao, competencia, valor_original, desconto, valor_final, vencimento, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pendente')`,
+          [aluno.id, matriculaId, `Mensalidade ${String(mes+1).padStart(2,'0')}/${anoBase} — ${turma.curso_nome} ${turma.nivel_nome}`, comp, valor, vDesc, vFinal, venc]);
+      }
+      // Taxa da Plataforma Acadêmica — 05/02 (bolsista integral não paga)
+      if (mod.lancarPlataforma) {
+        const valorPlat = Number(await getConfig('valor_plataforma', 35)) || 35;
+        const vencPlat = new Date(anoBase, 1, 5);
+        await client.query(
+          `INSERT INTO contas_receber (aluno_id, matricula_id, descricao, competencia, valor_original, desconto, valor_final, vencimento, status)
+           VALUES ($1,$2,$3,$4,$5,0,$5,$6,'pendente')`,
+          [aluno.id, matriculaId, `Taxa da Plataforma Acadêmica — ${turma.curso_nome} ${turma.nivel_nome}`, `${anoBase}-02`, valorPlat, vencPlat]);
+      }
+    }
+
+    // Taxa de Rematrícula — já PAGA (valor travado na criação do PIX / informado na efetivação manual)
+    const valorTaxa = mod.taxaIsenta ? 0 : Number(opts.valorTaxaPago != null ? opts.valorTaxaPago : (rem.valor_taxa != null ? rem.valor_taxa : remValorTaxa(cfg, remHoje())));
+    let taxaContaId = rem.taxa_conta_id;
+    if (!taxaContaId && valorTaxa > 0) {
+      const hojeD = new Date();
+      const tIns = await client.query(
+        `INSERT INTO contas_receber (aluno_id, matricula_id, descricao, competencia, valor_original, desconto, valor_final, vencimento, status, data_pagamento, forma_pagamento, recebido_por)
+         VALUES ($1,$2,$3,$4,$5,0,$5,$6,'paga',$6,$7,$8) RETURNING id`,
+        [aluno.id, matriculaId, `Taxa de Matrícula (Rematrícula ${rem.semestre}) — ${turma.curso_nome} ${turma.nivel_nome} (${turma.turma_nome})`,
+         `${hojeD.getFullYear()}-${String(hojeD.getMonth()+1).padStart(2,'0')}`, valorTaxa, hojeD, forma, opts.usuarioId || null]);
+      taxaContaId = tIns.rows[0].id;
+    }
+
+    // Responsável financeiro (para recibo/termo)
+    const resp = (await client.query(
+      `SELECT r.id, r.nome FROM aluno_responsavel ar JOIN responsaveis r ON r.id=ar.responsavel_id
+        WHERE ar.aluno_id=$1 ORDER BY ar.responsavel_financeiro DESC NULLS LAST, ar.id ASC LIMIT 1`, [aluno.id])).rows[0] || null;
+
+    // Emite Recibo e Termo online (verificáveis por QR), uma via cada
+    async function emitirDoc(tipo, valorDoc, formaDoc){
+      const codigo = await remGerarCodigo(client);
+      await client.query(
+        `INSERT INTO rematriculas_online (codigo, tipo, matricula_id, aluno_id, aluno_nome, aluno_cpf, responsavel_id, responsavel_nome,
+            curso, nivel, turma, turno, semestre, valor, forma, emitida_por, referente)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'rematricula_online')`,
+        [codigo, tipo, matriculaId, aluno.id, aluno.nome, aluno.cpf, resp?resp.id:null, resp?resp.nome:null,
+         turma.curso_nome, turma.nivel_nome, turma.turma_nome, turma.turno, rem.semestre, valorDoc, formaDoc, opts.usuarioId || null]);
+      return codigo;
+    }
+    const reciboCodigo = await emitirDoc('recibo', valorTaxa, forma);
+    const termoCodigo  = await emitirDoc('termo', null, null);
+
+    await client.query(
+      `UPDATE rematriculas_2027 SET matricula_nova_id=$1, taxa_conta_id=$2, valor_taxa=$3, recibo_codigo=$4, termo_codigo=$5,
+          pago_em=COALESCE(pago_em, NOW()) WHERE id=$6`,
+      [matriculaId, taxaContaId, valorTaxa, reciboCodigo, termoCodigo, remId]);
+
+    await client.query('COMMIT');
+    return { ...rem, status:'efetivada', matricula_nova_id: matriculaId, taxa_conta_id: taxaContaId, valor_taxa: valorTaxa, recibo_codigo: reciboCodigo, termo_codigo: termoCodigo };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch(_) {}
+    console.error('efetivarRematricula erro (rem ' + remId + '):', e.message);
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Confirma o PIX da rematrícula e efetiva (chamado pelo webhook e pelo polling de status)
+async function confirmarRematriculaPaga(txid){
+  const cliente = await pool.connect();
+  let remId = null, valor = null;
+  try {
+    await cliente.query('BEGIN');
+    const upd = await cliente.query(
+      `UPDATE rematricula_pagamentos SET status='CONCLUIDA', pago_em=NOW() WHERE txid=$1 AND status <> 'CONCLUIDA' RETURNING rematricula_id, valor`, [txid]);
+    if (!upd.rows.length) { await cliente.query('ROLLBACK'); cliente.release(); const ex = await pool.query(`SELECT 1 FROM rematricula_pagamentos WHERE txid=$1`, [txid]); return ex.rows.length>0; }
+    remId = upd.rows[0].rematricula_id; valor = Number(upd.rows[0].valor);
+    await cliente.query(`UPDATE rematriculas_2027 SET status='pago', pago_em=NOW() WHERE id=$1 AND status='pendente'`, [remId]);
+    await cliente.query('COMMIT');
+  } catch (e) {
+    try { await cliente.query('ROLLBACK'); } catch(_) {}
+    cliente.release();
+    console.error('confirmarRematriculaPaga rollback (txid ' + txid + '):', e.message); throw e;
+  }
+  cliente.release();
+  // Efetiva FORA da transação do pagamento (tem a sua própria); se falhar, a linha fica 'pago' e pode ser efetivada pela Gestão.
+  try { await efetivarRematricula(remId, { forma:'PIX', valorTaxaPago: valor }); }
+  catch (e) { console.error('Falha ao efetivar a rematrícula ' + remId + ' após o pagamento:', e.message); }
+  return true;
+}
+
+// ---- Gestão ----
+app.get('/admin/rematricula/veteranos', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const cfg = await remConfig();
+    const r = await pool.query(
+      `SELECT a.id AS aluno_id, a.nome, a.codigo, a.cpf, t.id AS turma_atual_id, t.nome AS turma_atual, t.turno,
+              rm.id AS rem_id, rm.turma_destino_id, rm.autorizacao_manual, rm.status, rm.aceite_termo
+         FROM matriculas m
+         JOIN alunos a ON a.id = m.aluno_id
+         JOIN turmas t ON t.id = m.turma_id
+         LEFT JOIN rematriculas_2027 rm ON rm.aluno_id = a.id AND rm.semestre = $1
+        WHERE m.status = 'ativa' AND a.status = 'ativo'
+        ORDER BY t.nome, a.nome`, [cfg.semestre]);
+    const itens = [];
+    for (const row of r.rows) {
+      itens.push({ ...row, quitado: await remQuitado(row.aluno_id, cfg.corte) });
+    }
+    res.json({ semestre: cfg.semestre, corte: cfg.corte, itens });
+  } catch (e) { console.error('Erro veteranos rematrícula:', e); res.status(500).json({ erro: 'Erro ao listar veteranos.' }); }
+});
+
+app.post('/admin/rematricula/destino', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const alunoId = Number(req.body.aluno_id);
+    const turmaDestino = req.body.turma_destino_id ? Number(req.body.turma_destino_id) : null;
+    const manual = req.body.autorizacao_manual === true || req.body.autorizacao_manual === 'true';
+    if (!alunoId) return res.status(400).json({ erro: 'Aluno não informado.' });
+    const cfg = await remConfig();
+    if (turmaDestino) { const t = await remTurmaInfo(turmaDestino); if (!t) return res.status(404).json({ erro: 'Turma de destino não encontrada.' }); }
+    const origem = await remMatriculaOrigem(alunoId);
+    const up = await pool.query(
+      `INSERT INTO rematriculas_2027 (aluno_id, matricula_origem_id, semestre, turma_destino_id, autorizacao_manual, autorizado_por, autorizado_em)
+       VALUES ($1,$2,$3,$4,$5, CASE WHEN $5 THEN $6::integer ELSE NULL END, CASE WHEN $5 THEN NOW() ELSE NULL END)
+       ON CONFLICT (aluno_id, semestre) DO UPDATE
+         SET turma_destino_id = EXCLUDED.turma_destino_id,
+             autorizacao_manual = EXCLUDED.autorizacao_manual,
+             autorizado_por = CASE WHEN EXCLUDED.autorizacao_manual THEN $6::integer ELSE rematriculas_2027.autorizado_por END,
+             autorizado_em = CASE WHEN EXCLUDED.autorizacao_manual AND NOT rematriculas_2027.autorizacao_manual THEN NOW() ELSE rematriculas_2027.autorizado_em END,
+             matricula_origem_id = COALESCE(rematriculas_2027.matricula_origem_id, EXCLUDED.matricula_origem_id)
+       RETURNING *`,
+      [alunoId, origem, cfg.semestre, turmaDestino, manual, req.usuario.id]);
+    res.json({ ok: true, rematricula: up.rows[0] });
+  } catch (e) { console.error('Erro definir destino rematrícula:', e); res.status(500).json({ erro: 'Erro ao salvar o destino.' }); }
+});
+
+app.post('/admin/rematricula/:id/efetivar', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const rem = (await pool.query(`SELECT * FROM rematriculas_2027 WHERE id=$1`, [req.params.id])).rows[0];
+    if (!rem) return res.status(404).json({ erro: 'Rematrícula não encontrada.' });
+    if (rem.status === 'efetivada') return res.status(400).json({ erro: 'Rematrícula já efetivada.' });
+    if (!rem.turma_destino_id) return res.status(400).json({ erro: 'Defina a turma de destino antes de efetivar.' });
+    const forma = String(req.body.forma || 'Presencial').trim();
+    const cfg = await remConfig();
+    const valorTaxa = (req.body.valor != null && req.body.valor !== '') ? Number(req.body.valor) : remValorTaxa(cfg, remHoje());
+    const out = await efetivarRematricula(Number(req.params.id), { forma, valorTaxaPago: valorTaxa, usuarioId: req.usuario.id });
+    res.json({ ok: true, matricula_nova_id: out.matricula_nova_id, recibo_codigo: out.recibo_codigo, termo_codigo: out.termo_codigo });
+  } catch (e) {
+    console.error('Erro efetivar rematrícula (manual):', e);
+    const code = /Defina|não encontrad|inválid|isento/i.test(e.message || '') ? 400 : 500;
+    res.status(code).json({ erro: e.message || 'Erro ao efetivar a rematrícula.' });
+  }
+});
+
+// ---- Portal dos Pais ----
+app.get('/publico/portal/aluno/:id/rematricula', autenticarResponsavel, async (req, res) => {
+  try {
+    const alunoId = Number(req.params.id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) return res.status(403).json({ erro: 'Aluno não vinculado a este responsável.' });
+    const st = await remStatusAluno(alunoId);
+    const linha = st.linha || {};
+    res.json({
+      disponivel: st.disponivel, motivo: st.motivo, status: linha.status || 'pendente',
+      aceite_termo: !!linha.aceite_termo, destino: st.destino, valor_taxa: st.valor_taxa,
+      janela: { datas: st.cfg.datas, hoje: st.hoje, aberta: st.cfg.aberta },
+      mensalidades: { parcelas: 5, valor: Number(((await getConfig('mensalidades', {}))||{})[st.destino ? st.destino.curso : ''] || 0),
+                      vencimentos: ['10/02','10/03','10/04','10/05','10/06'], desconto_pontualidade: Number(await getConfig('desconto_pontualidade', 30)) || 30 },
+      plataforma: { valor: Number(await getConfig('valor_plataforma', 35)) || 35, vencimento: '05/02/' + (st.cfg.semestre.split('.')[0]) },
+      jaEfetivada: st.jaEfetivada,
+      documentos: st.jaEfetivada ? { recibo_codigo: linha.recibo_codigo, termo_codigo: linha.termo_codigo, fique_ligado_url: st.cfg.fiqueLigado, matricula_nova_id: linha.matricula_nova_id } : null
+    });
+  } catch (e) { console.error('Erro status rematrícula (portal):', e); res.status(500).json({ erro: 'Erro ao consultar a rematrícula.' }); }
+});
+
+app.post('/publico/portal/aluno/:id/rematricula/aceite', autenticarResponsavel, async (req, res) => {
+  try {
+    const alunoId = Number(req.params.id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) return res.status(403).json({ erro: 'Aluno não vinculado a este responsável.' });
+    const st = await remStatusAluno(alunoId);
+    if (!st.disponivel) return res.status(400).json({ erro: st.motivo || 'Rematrícula indisponível.' });
+    await pool.query(`UPDATE rematriculas_2027 SET aceite_termo=TRUE, aceite_em=NOW() WHERE aluno_id=$1 AND semestre=$2`, [alunoId, st.cfg.semestre]);
+    res.json({ ok: true });
+  } catch (e) { console.error('Erro aceite rematrícula:', e); res.status(500).json({ erro: 'Erro ao registrar o aceite.' }); }
+});
+
+app.post('/publico/portal/aluno/:id/rematricula/pix', autenticarResponsavel, async (req, res) => {
+  try {
+    if (!mpConfigurado()) return res.status(503).json({ erro: 'Pagamento via PIX ainda não está configurado.' });
+    const alunoId = Number(req.params.id);
+    if (!await vinculoOk(req.responsavelId, alunoId)) return res.status(403).json({ erro: 'Aluno não vinculado a este responsável.' });
+    const st = await remStatusAluno(alunoId);
+    if (!st.disponivel) return res.status(400).json({ erro: st.motivo || 'Rematrícula indisponível.' });
+    if (!st.linha || !st.linha.aceite_termo) return res.status(400).json({ erro: 'É necessário aceitar o Termo antes de pagar.' });
+    const remId = st.linha.id;
+    const valor = st.valor_taxa;
+    // Trava o valor da taxa na linha
+    await pool.query(`UPDATE rematriculas_2027 SET valor_taxa=$1 WHERE id=$2`, [valor, remId]);
+    // Reaproveita cobrança ATIVA válida
+    const ex = await pool.query(
+      `SELECT txid, copia_cola, valor FROM rematricula_pagamentos
+        WHERE rematricula_id=$1 AND status='ATIVA' AND expira_em > NOW() + INTERVAL '2 minutes' ORDER BY criado_em DESC LIMIT 1`, [remId]);
+    if (ex.rows.length && ex.rows[0].copia_cola && Number(ex.rows[0].valor) === Number(valor)) {
+      return res.json({ txid: ex.rows[0].txid, copia_cola: ex.rows[0].copia_cola, valor });
+    }
+    const idem = crypto.randomBytes(16).toString('hex');
+    const pay = await mpCriarPix(valor, `Rematrícula ${st.cfg.semestre} CEMIC`, idem, 'rem|' + remId);
+    const pid = String(pay.id);
+    const td = (pay.point_of_interaction && pay.point_of_interaction.transaction_data) || {};
+    await pool.query(
+      `INSERT INTO rematricula_pagamentos (txid, rematricula_id, valor, copia_cola, status, expira_em) VALUES ($1,$2,$3,$4,'ATIVA',$5)`,
+      [pid, remId, valor, td.qr_code || '', pay.date_of_expiration || null]);
+    res.json({ txid: pid, copia_cola: td.qr_code || '', qr_base64: td.qr_code_base64 || '', valor });
+  } catch (e) { console.error('Erro gerar PIX rematrícula:', e); res.status(500).json({ erro: 'Não foi possível gerar o PIX agora. Tente novamente.' }); }
+});
+
+app.get('/publico/portal/rematricula/pix/:txid/status', autenticarResponsavel, async (req, res) => {
+  try {
+    const txid = req.params.txid;
+    const q = await pool.query(
+      `SELECT rp.status, rm.aluno_id FROM rematricula_pagamentos rp JOIN rematriculas_2027 rm ON rm.id=rp.rematricula_id WHERE rp.txid=$1`, [txid]);
+    if (!q.rows.length) return res.status(404).json({ erro: 'Cobrança não encontrada.' });
+    if (!await vinculoOk(req.responsavelId, q.rows[0].aluno_id)) return res.status(403).json({ erro: 'Sem acesso a esta cobrança.' });
+    if (q.rows[0].status === 'CONCLUIDA') return res.json({ status: 'CONCLUIDA' });
+    if (mpConfigurado()) {
+      try { const pay = await mpConsultarPagamento(txid); if (pay && pay.status === 'approved') { await confirmarRematriculaPaga(txid); return res.json({ status: 'CONCLUIDA' }); } }
+      catch (e) { console.error('Rematrícula status MP:', e.message); }
+    }
+    res.json({ status: 'ATIVA' });
+  } catch (e) { console.error('Erro status PIX rematrícula:', e); res.status(500).json({ erro: 'Erro ao consultar o status.' }); }
+});
+
+
+// ---- Gestão: gerar Turma 2027.1 a partir de uma turma de 2026.2 (lote) ----
+app.post('/admin/turmas/:id/gerar-rematricula', autenticar, somenteGestao, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const origem = (await client.query(`SELECT * FROM turmas WHERE id=$1`, [req.params.id])).rows[0];
+    if (!origem) { return res.status(404).json({ erro: 'Turma de origem não encontrada.' }); }
+    const cfg = await remConfig();
+    const semestre = cfg.semestre;
+    const nivelId = req.body.nivel_id ? Number(req.body.nivel_id) : origem.nivel_id;
+    const nv = (await client.query(`SELECT id FROM niveis WHERE id=$1`, [nivelId])).rows[0];
+    if (!nv) { return res.status(400).json({ erro: 'Nível de destino inválido.' }); }
+    const nome = String(req.body.nome || '').trim() || (origem.nome + ' — ' + semestre);
+    const turno = (String(req.body.turno || origem.turno || '').trim()) || null;
+    const capacidade = Number(req.body.capacidade) || origem.capacidade || 15;
+    const plataformaModulo = (req.body.plataforma_modulo !== undefined)
+      ? (String(req.body.plataforma_modulo || '').trim() || null)
+      : (origem.plataforma_modulo || null);
+
+    await client.query('BEGIN');
+    let destino = (await client.query(`SELECT * FROM turmas WHERE gerada_de_turma_id=$1 AND semestre=$2`, [origem.id, semestre])).rows[0];
+    if (destino) {
+      await client.query(`UPDATE turmas SET nivel_id=$1, nome=$2, turno=$3, capacidade=$4, plataforma_modulo=$5 WHERE id=$6`,
+        [nivelId, nome, turno, capacidade, plataformaModulo, destino.id]);
+    } else {
+      const ins = await client.query(
+        `INSERT INTO turmas (nivel_id, nome, semestre, turno, capacidade, status, plataforma_modulo, gerada_de_turma_id)
+         VALUES ($1,$2,$3,$4,$5,'em_formacao',$6,$7) RETURNING *`,
+        [nivelId, nome, semestre, turno, capacidade, plataformaModulo, origem.id]);
+      destino = ins.rows[0];
+    }
+    const ativos = (await client.query(
+      `SELECT m.aluno_id, m.id AS matricula_id FROM matriculas m WHERE m.turma_id=$1 AND m.status='ativa'`, [origem.id])).rows;
+    let lancados = 0;
+    for (const al of ativos) {
+      const up = await client.query(
+        `INSERT INTO rematriculas_2027 (aluno_id, matricula_origem_id, semestre, turma_destino_id, status)
+         VALUES ($1,$2,$3,$4,'pendente')
+         ON CONFLICT (aluno_id, semestre) DO UPDATE
+           SET turma_destino_id = EXCLUDED.turma_destino_id,
+               matricula_origem_id = COALESCE(rematriculas_2027.matricula_origem_id, EXCLUDED.matricula_origem_id)
+           WHERE rematriculas_2027.status <> 'efetivada'
+         RETURNING id`, [al.aluno_id, al.matricula_id, semestre, destino.id]);
+      if (up.rows.length) lancados++;
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ turma_destino: { id: destino.id, nome, semestre, turno, nivel_id: nivelId }, pre_rematriculados: lancados, alunos_na_origem: ativos.length });
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Erro gerar turma 2027.1:', e);
+    if (e.code === '23505') return res.status(409).json({ erro: 'Já existe uma turma com esse nome em 2027.1. Escolha outro nome.' });
+    res.status(500).json({ erro: 'Erro ao gerar a turma 2027.1.' });
+  } finally { client.release(); }
+});
+
+// Lista as turmas 2027.1 já geradas, com contadores (pré-rematriculados × efetivados)
+app.get('/admin/rematricula/turmas-geradas', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const cfg = await remConfig();
+    const r = await pool.query(
+      `SELECT t.id, t.nome, t.turno, t.semestre, t.gerada_de_turma_id, c.nome AS curso_nome, n.nome AS nivel_nome,
+              og.nome AS origem_nome,
+              COUNT(rm.id)::int AS total,
+              COUNT(rm.id) FILTER (WHERE rm.status='efetivada')::int AS efetivados
+         FROM turmas t
+         JOIN niveis n ON n.id=t.nivel_id JOIN cursos c ON c.id=n.curso_id
+         LEFT JOIN turmas og ON og.id=t.gerada_de_turma_id
+         LEFT JOIN rematriculas_2027 rm ON rm.turma_destino_id=t.id AND rm.semestre=$1
+        WHERE t.semestre=$1
+        GROUP BY t.id, c.nome, n.nome, og.nome
+        ORDER BY t.nome`, [cfg.semestre]);
+    res.json({ semestre: cfg.semestre, turmas: r.rows });
+  } catch (e) { console.error('Erro turmas geradas:', e); res.status(500).json({ erro: 'Erro ao listar turmas 2027.1.' }); }
+});
+
+// Alunos (pré-rematriculados) de uma turma 2027.1, por código, com status
+app.get('/admin/rematricula/turma-destino/:id', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const cfg = await remConfig();
+    const r = await pool.query(
+      `SELECT a.id AS aluno_id, a.nome, a.codigo, rm.id AS rem_id, rm.status, rm.aceite_termo, rm.autorizacao_manual,
+              rm.matricula_nova_id, rm.recibo_codigo, rm.termo_codigo, rm.valor_taxa
+         FROM rematriculas_2027 rm JOIN alunos a ON a.id=rm.aluno_id
+        WHERE rm.turma_destino_id=$1 AND rm.semestre=$2
+        ORDER BY a.nome`, [req.params.id, cfg.semestre]);
+    const itens = [];
+    for (const row of r.rows) itens.push({ ...row, quitado: await remQuitado(row.aluno_id, cfg.corte) });
+    res.json({ itens });
+  } catch (e) { console.error('Erro turma destino rematrícula:', e); res.status(500).json({ erro: 'Erro ao listar os alunos.' }); }
 });
 
 app.use(express.static(PASTA_PUBLIC));
@@ -7555,7 +8044,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.13 (Prova de Recuperacao: editor questao-a-questao com autosave - add/editar/excluir questao avulsa; excluir prova em rascunho; validacao estrutural movida para o liberar)',
+      versao: '4.16 (Rematricula 2027.1: revisao de engenharia - modalidade (bolsista/IEMA/Especial) na efetivacao, trava mensalidade zero, fix double-release/leak de conexao)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
