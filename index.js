@@ -911,6 +911,9 @@ async function initDB() {
   await migrar('idx_rem_aluno', `CREATE INDEX IF NOT EXISTS idx_rem_aluno ON rematriculas_2027 (aluno_id, semestre)`);
   await migrar('idx_rem_pag_txid', `CREATE INDEX IF NOT EXISTS idx_rem_pag_txid ON rematricula_pagamentos (txid)`);
   await migrar('turmas_gerada_de', `ALTER TABLE turmas ADD COLUMN IF NOT EXISTS gerada_de_turma_id INTEGER REFERENCES turmas(id) ON DELETE SET NULL`);
+  await migrar('mat_notas_encerradas', `ALTER TABLE matriculas ADD COLUMN IF NOT EXISTS notas_encerradas_em TIMESTAMP`);
+  await migrar('mat_resultado_recuperacao', `ALTER TABLE matriculas DROP CONSTRAINT IF EXISTS matriculas_resultado_check`);
+  await migrar('mat_resultado_recuperacao2', `ALTER TABLE matriculas ADD CONSTRAINT matriculas_resultado_check CHECK (resultado IN ('aprovado','reprovado','recuperacao'))`);
   await migrar('idx_professor_horas_prof', `CREATE INDEX IF NOT EXISTS idx_professor_horas_prof ON professor_horas (professor_id, data)`);
   await migrar('idx_ep_prog_ativ', `CREATE INDEX IF NOT EXISTS idx_ep_prog_ativ ON english_platform_progresso (aluno_id, atividade_idx)`);
   await migrar('idx_ep_prog_atualizado', `CREATE INDEX IF NOT EXISTS idx_ep_prog_atualizado ON english_platform_progresso (atualizado_em)`);
@@ -5536,6 +5539,59 @@ app.get('/publico/portal/aluno/:id/conteudos', autenticarResponsavel, async (req
   } catch (e) { console.error('Erro portal conteudos:', e); res.status(500).json({ erro: 'Erro ao carregar os conteúdos.' }); }
 });
 
+// Média ponderada de um bimestre a partir das linhas (avaliacoes+nota) de um aluno.
+// A nota de recuperação (substitui_avaliacao_id) substitui a avaliação-alvo no cálculo.
+function mediaBimDe(rows, bim){
+  const linhas = rows.filter(x => (x.bimestre || 1) === bim);
+  const subNota = {};
+  linhas.forEach(x => { if (x.substitui_avaliacao_id != null && x.nota != null) subNota[x.substitui_avaliacao_id] = Number(x.nota); });
+  const com = [];
+  linhas.filter(x => x.substitui_avaliacao_id == null).forEach(x => {
+    const nota = (subNota[x.id] != null) ? subNota[x.id] : x.nota;
+    if (nota != null) com.push({ nota: Number(nota), peso: Number(x.peso || 1) });
+  });
+  if (!com.length) return null;
+  const sp = com.reduce((s, t) => s + t.peso, 0);
+  const so = com.reduce((s, t) => s + t.nota * t.peso, 0);
+  return sp > 0 ? Number((so / sp).toFixed(2)) : null;
+}
+async function mediasDoAluno(turmaId, matriculaId){
+  const r = await pool.query(
+    `SELECT av.id, av.peso, av.bimestre, av.substitui_avaliacao_id, n.nota
+       FROM avaliacoes av LEFT JOIN notas n ON n.avaliacao_id = av.id AND n.matricula_id = $2
+      WHERE av.turma_id = $1`, [turmaId, matriculaId]);
+  return { 1: mediaBimDe(r.rows, 1), 2: mediaBimDe(r.rows, 2) };
+}
+function statusFinalLabel(resultado){
+  return resultado === 'aprovado' ? 'Aprovado' : (resultado === 'recuperacao' ? 'Em recuperação' : (resultado === 'reprovado' ? 'Reprovado' : null));
+}
+
+// Portal do Professor — encerrar lançamento de notas: calcula M1, M2, Média Final = (M1+M2)/2
+// e publica aos pais (>=7 Aprovado, <7 Em recuperação). Não trava a edição; reencerrar recalcula.
+app.post('/professor/turmas/:id/encerrar-notas', autenticar, somenteProfessor, async (req, res) => {
+  try {
+    if (!await podeTurma(req, req.params.id)) return res.status(403).json({ erro: 'Turma não vinculada ao seu cadastro.' });
+    const mats = (await pool.query(
+      `SELECT m.id, a.nome, a.codigo FROM matriculas m JOIN alunos a ON a.id = m.aluno_id
+        WHERE m.turma_id = $1 AND m.status = 'ativa' ORDER BY a.nome`, [req.params.id])).rows;
+    let publicados = 0, pendentes = 0; const itens = [];
+    for (const m of mats) {
+      const md = await mediasDoAluno(req.params.id, m.id);
+      if (md[1] != null && md[2] != null) {
+        const final = Number((((md[1] + md[2]) / 2)).toFixed(2));
+        const resultado = final >= 7 ? 'aprovado' : 'recuperacao';
+        await pool.query(`UPDATE matriculas SET media_final=$1, resultado=$2, notas_encerradas_em=NOW() WHERE id=$3`, [final, resultado, m.id]);
+        publicados++;
+        itens.push({ aluno: m.nome, codigo: m.codigo, m1: md[1], m2: md[2], media_final: final, resultado, status: statusFinalLabel(resultado) });
+      } else {
+        pendentes++;
+        itens.push({ aluno: m.nome, codigo: m.codigo, m1: md[1], m2: md[2], media_final: null, resultado: null, status: null, pendente: true });
+      }
+    }
+    res.json({ publicados, pendentes, total: mats.length, itens });
+  } catch (e) { console.error('Erro encerrar notas:', e); res.status(500).json({ erro: 'Erro ao encerrar o lançamento de notas.' }); }
+});
+
 app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, res) => {
   try {
     const alunoId = Number(req.params.id);
@@ -5548,22 +5604,11 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
        LEFT JOIN notas n ON n.avaliacao_id = av.id AND n.matricula_id = $2
        WHERE av.turma_id = $1
        ORDER BY av.bimestre NULLS FIRST, av.data NULLS LAST, av.id`, [mat.turma_id, mat.matricula_id]);
-    const mediaBim = (bim) => {
-      const linhas = r.rows.filter(x => (x.bimestre || 1) === bim);
-      // nota da recuperacao substitui a avaliacao-alvo no calculo da media
-      const subNota = {};
-      linhas.forEach(x => { if (x.substitui_avaliacao_id != null && x.nota != null) subNota[x.substitui_avaliacao_id] = Number(x.nota); });
-      const com = [];
-      linhas.filter(x => x.substitui_avaliacao_id == null).forEach(x => {
-        const nota = (subNota[x.id] != null) ? subNota[x.id] : x.nota;
-        if (nota != null) com.push({ nota: Number(nota), peso: Number(x.peso || 1) });
-      });
-      if (!com.length) return null;
-      const sp = com.reduce((s, t) => s + t.peso, 0);
-      const so = com.reduce((s, t) => s + t.nota * t.peso, 0);
-      return sp > 0 ? Number((so / sp).toFixed(2)) : null;
-    };
-    const medias = { 1: mediaBim(1), 2: mediaBim(2) };
+    const medias = { 1: mediaBimDe(r.rows, 1), 2: mediaBimDe(r.rows, 2) };
+    // Média Final publicada aos pais somente após o professor encerrar o lançamento
+    const fin = (await pool.query(`SELECT media_final, resultado, notas_encerradas_em FROM matriculas WHERE id=$1`, [mat.matricula_id])).rows[0] || {};
+    let mediaFinal = null, statusFinal = null;
+    if (fin.notas_encerradas_em && fin.media_final != null) { mediaFinal = Number(fin.media_final); statusFinal = statusFinalLabel(fin.resultado); }
     // Transparência: para a avaliação "Desempenho na Plataforma" ainda sem nota oficial
     // lançada, anexa a nota PARCIAL (acerto puro já calculado) como prévia, em vez de "a corrigir".
     const isDesemp = (nome) => /desempenho.*plataforma/i.test(nome || '');
@@ -5578,7 +5623,7 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
         const auto = isDesemp(x.nome);
         return { ...x, auto, parcial: (auto && x.nota == null) ? notaParcial : null };
       });
-    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1] });
+    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1], media_final: mediaFinal, status_final: statusFinal });
   } catch (e) { console.error('Erro portal notas:', e); res.status(500).json({ erro: 'Erro ao carregar as notas.' }); }
 });
 
@@ -8044,7 +8089,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.16 (Rematricula 2027.1: revisao de engenharia - modalidade (bolsista/IEMA/Especial) na efetivacao, trava mensalidade zero, fix double-release/leak de conexao)',
+      versao: '4.17 (Portal do Professor: encerrar lancamento de notas - Media Final = (M1+M2)/2, status Aprovado >=7 / Em recuperacao <7, publicado no boletim dos pais)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
