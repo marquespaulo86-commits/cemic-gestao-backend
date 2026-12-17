@@ -14,6 +14,10 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
+// helmet é opcional: se o pacote não estiver instalado em produção, o servidor NÃO cai.
+let helmet = null;
+try { helmet = require('helmet'); }
+catch (e) { console.warn('[helmet] pacote não instalado — seguindo sem ele. Para ativar: npm install helmet --save'); }
 
 const app = express();
 app.set('trust proxy', 1);
@@ -27,6 +31,14 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));   // garante resposta ao preflight em todas as rotas
+// helmet com configuração permissiva (não quebra CORS nem o SPA); só liga se o pacote existir.
+if (helmet) app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginResourcePolicy: false,
+  crossOriginOpenerPolicy: false,
+  crossOriginEmbedderPolicy: false,
+  frameguard: false
+}));
 app.use(express.json({ limit: '12mb' }));
 
 // ---------- Variáveis de ambiente obrigatórias ----------
@@ -1040,7 +1052,7 @@ async function seedConfiguracoes() {
     }), 'Composição da nota por bimestre (etapas e pesos) — base para as avaliações das turmas'],
     ['calendario_observacao', JSON.stringify('O presente calendário está sujeito a modificações, considerando o Calendário Escolar Regular do IEMA Pleno Dr.º João Bacelar Portela.'), 'Observação exibida ao pé do calendário acadêmico'],
     ['valor_hora_aula', JSON.stringify(0), 'Valor padrão da hora-aula do professor (R$)'],
-    ['bimestre_periodos', JSON.stringify({ '1': { inicio: '2026-08-01', fim: '2026-10-15' }, '2': { inicio: '2026-10-16', fim: '2026-12-14' } }), 'Períodos dos bimestres (início e fim) usados na geração de notas da Plataforma']
+    ['bimestre_periodos', JSON.stringify({ '1': { inicio: '2026-08-01', fim: '2026-10-15' }, '2': { inicio: '2026-10-16', fim: '2026-12-16' } }), 'Períodos dos bimestres (início e fim) usados na geração de notas da Plataforma']
   ];
   for (const [chave, valor, descricao] of padroes) {
     await pool.query(
@@ -5640,6 +5652,49 @@ app.post('/admin/turmas/:id/desempenho-lancar', autenticar, somenteGestao, async
   } catch (e) { try { await client.query('ROLLBACK'); } catch(_){} client.release(); console.error('Erro lançar desempenho:', e); res.status(500).json({ erro: 'Erro ao lançar as notas.' }); }
 });
 
+// Reprocessa a nota "Desempenho na Plataforma" de UM aluno (matrícula) da turma, no período informado.
+app.post('/admin/turmas/:id/desempenho-lancar-aluno', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const matriculaId = Number(req.body.matricula_id);
+    const inicio = String(req.body.inicio || '').slice(0, 10), fim = String(req.body.fim || '').slice(0, 10), bimestre = Number(req.body.bimestre) || 1;
+    if (!matriculaId) return res.status(400).json({ erro: 'Informe o aluno (matrícula).' });
+    if (!inicio || !fim) return res.status(400).json({ erro: 'Informe o período inicial e final.' });
+    // Resolve (ou cria) a avaliação "Desempenho na Plataforma" do bimestre — mesma lógica do lançamento da turma.
+    let avId;
+    const av = await pool.query(
+      `SELECT id FROM avaliacoes WHERE turma_id = $1 AND bimestre = $2 AND nome ILIKE '%desempenho%plataforma%' ORDER BY id LIMIT 1`,
+      [req.params.id, bimestre]);
+    if (av.rows.length) avId = av.rows[0].id;
+    else {
+      const avNull = await pool.query(
+        `SELECT id FROM avaliacoes WHERE turma_id = $1 AND bimestre IS NULL AND nome ILIKE '%desempenho%plataforma%' ORDER BY id LIMIT 1`,
+        [req.params.id]);
+      if (avNull.rows.length) { avId = avNull.rows[0].id; await pool.query(`UPDATE avaliacoes SET bimestre = $1 WHERE id = $2`, [bimestre, avId]); }
+      else {
+        const modelo = await getConfig('sistema_avaliacao', null);
+        const etapas = (modelo && modelo.etapas && modelo.etapas[String(bimestre)]) || [];
+        const et = etapas.find(e => /desempenho.*plataforma/i.test(e && e.nome || ''));
+        const peso = et && Number(et.peso) > 0 ? Number(et.peso) : 1;
+        const ins = await pool.query(
+          `INSERT INTO avaliacoes (turma_id, nome, peso, bimestre) VALUES ($1,$2,$3,$4) RETURNING id`,
+          [req.params.id, 'Desempenho na Plataforma', peso, bimestre]);
+        avId = ins.rows[0].id;
+      }
+    }
+    const prev = await previaDesempenho(req.params.id, inicio, fim);
+    const aluno = (prev.alunos || []).find(a => Number(a.matricula_id) === matriculaId);
+    if (!aluno) return res.status(404).json({ erro: 'Aluno não encontrado nesta turma.' });
+    if (aluno.nota == null) return res.json({ ok: true, lancada: false, sem_correcao: true, nota: null, nome: aluno.nome });
+    const u = await pool.query(
+      `INSERT INTO notas (avaliacao_id, matricula_id, nota, manual, lancada_por, lancada_em)
+       VALUES ($1,$2,$3,FALSE,$4,NOW())
+       ON CONFLICT (avaliacao_id, matricula_id)
+       DO UPDATE SET nota = EXCLUDED.nota, lancada_por = EXCLUDED.lancada_por, lancada_em = NOW()
+       WHERE notas.manual = FALSE`, [avId, matriculaId, aluno.nota, req.usuario.id]);
+    res.json({ ok: true, lancada: u.rowCount > 0, preservada_manual: u.rowCount === 0, nota: aluno.nota, pct: aluno.pct, nome: aluno.nome });
+  } catch (e) { console.error('Erro lançar desempenho aluno:', e); res.status(500).json({ erro: 'Erro ao reprocessar a nota do aluno.' }); }
+});
+
 // ---------- Portal dos Pais: acadêmico (professor -> responsável) ----------
 async function vinculoOk(respId, alunoId) {
   const r = await pool.query(`SELECT 1 FROM aluno_responsavel WHERE responsavel_id = $1 AND aluno_id = $2`, [respId, alunoId]);
@@ -8287,7 +8342,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.21 (Admin: gerar etapas de avaliacao do bimestre por turma ou em todas as turmas, sem duplicar)',
+      versao: '4.23 (helmet opcional; reprocessar nota da Plataforma por aluno; 2o bimestre ate 16/12; etapas de avaliacao por turma/todas)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
