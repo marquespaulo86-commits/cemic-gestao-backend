@@ -5841,7 +5841,18 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
         const auto = isDesemp(x.nome);
         return { ...x, auto, parcial: (auto && x.nota == null) ? notaParcial : null };
       });
-    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1], media_final: mediaFinal, status_final: statusFinal });
+    // Prévia (antes do encerramento oficial): média final provisória com base nas notas já lançadas
+    // (pendências dentro de cada bimestre já contam como zero no cálculo da média do bimestre).
+    // Serve para avisar os pais sobre a recuperação antes do fechamento do semestre.
+    let previa = null;
+    if (!fin.notas_encerradas_em) {
+      const presentes = [medias[1], medias[2]].filter(v => v != null);
+      if (presentes.length) {
+        const pf = Number((presentes.reduce((a, b) => a + b, 0) / presentes.length).toFixed(2));
+        previa = { media: pf, recuperacao: pf < 7, label: pf < 7 ? 'Precisará de recuperação' : 'Acima da média' };
+      }
+    }
+    res.json({ turma: mat.turma_nome, semestre: mat.semestre, itens, medias, media: medias[1], media_final: mediaFinal, status_final: statusFinal, previa });
   } catch (e) { console.error('Erro portal notas:', e); res.status(500).json({ erro: 'Erro ao carregar as notas.' }); }
 });
 
@@ -8355,7 +8366,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.26 (Media Final ao vivo no boletim apos encerrar; autorizacao manual libera rematricula; media com divisor fixo; Plataforma por aluno)',
+      versao: '4.27 (previa de recuperacao no boletim antes do encerramento; Media Final ao vivo; autorizacao manual rematricula; media divisor fixo)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
