@@ -7844,10 +7844,13 @@ async function remStatusAluno(alunoId){
   let disponivel = false, motivo = '';
   if (jaEfetivada) { motivo = 'Rematrícula já efetivada.'; }
   else if (mod.taxaIsenta) { motivo = 'Aluno isento de taxa — a rematrícula é feita pela secretaria.'; }
-  else if (!cfg.aberta) { motivo = 'A rematrícula online não está aberta no momento.'; }
-  else if (!(janelaData || manual)) { motivo = 'Fora do período da rematrícula online. Procure a secretaria.'; }
-  else if (!(quitado || manual)) { motivo = 'Há parcelas em aberto até a data de corte. Regularize ou procure a secretaria.'; }
   else if (!temDestino) { motivo = 'A turma de 2027.1 ainda não foi definida pela secretaria.'; }
+  // Autorização manual da Gestão = matrícula antecipada: libera independentemente do interruptor
+  // da janela, das datas previstas e da quitação (as datas servem apenas para a abertura automática).
+  else if (manual) { disponivel = true; }
+  else if (!cfg.aberta) { motivo = 'A rematrícula online não está aberta no momento.'; }
+  else if (!janelaData) { motivo = 'Fora do período da rematrícula online. Procure a secretaria.'; }
+  else if (!quitado) { motivo = 'Há parcelas em aberto até a data de corte. Regularize ou procure a secretaria.'; }
   else { disponivel = true; }
   let destino = null;
   if (temDestino) { const t = await remTurmaInfo(linha.turma_destino_id); if (t) destino = { turma: t.turma_nome, curso: t.curso_nome, nivel: t.nivel_nome, turno: t.turno, semestre: t.semestre }; }
@@ -8348,7 +8351,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.24 (media do bimestre com divisor fixo: nota faltante conta como zero, soma dividida pelo total de etapas; reprocessar Plataforma por aluno; helmet opcional)',
+      versao: '4.25 (autorizacao manual da rematricula libera o online independentemente das datas/janela/quitacao; media com divisor fixo; reprocessar Plataforma por aluno; helmet opcional)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
