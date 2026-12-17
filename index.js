@@ -6553,6 +6553,50 @@ app.post('/professor/turmas/:id/avaliacoes/modelo', autenticar, somenteProfessor
   } catch (e) { console.error('Erro aplicar modelo:', e); res.status(500).json({ erro: 'Erro ao criar as avaliações do bimestre.' }); }
 });
 
+// Aplica as etapas do modelo (sistema_avaliacao) de um bimestre a uma turma — sem duplicar.
+async function aplicarModeloEtapasTurma(turmaId, etapas, bim) {
+  let criadas = 0;
+  for (const et of etapas) {
+    if (!et || !et.nome) continue;
+    const ja = await pool.query(
+      `SELECT 1 FROM avaliacoes WHERE turma_id = $1 AND nome = $2 AND bimestre IS NOT DISTINCT FROM $3`,
+      [turmaId, et.nome, bim]);
+    if (ja.rows.length) continue;
+    await pool.query(
+      `INSERT INTO avaliacoes (turma_id, nome, peso, bimestre) VALUES ($1,$2,$3,$4)`,
+      [turmaId, et.nome, Number(et.peso) > 0 ? Number(et.peso) : 1, bim]);
+    criadas++;
+  }
+  return criadas;
+}
+
+// Gestão: gera as etapas do bimestre em uma turma (turma_id) ou em todas as turmas ativas.
+app.post('/admin/avaliacoes/aplicar-modelo', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const bim = Number(req.body.bimestre);
+    if (![1, 2].includes(bim)) return res.status(400).json({ erro: 'Informe o bimestre (1 ou 2).' });
+    const modelo = await getConfig('sistema_avaliacao', null);
+    const etapas = (modelo && modelo.etapas && modelo.etapas[String(bim)]) || [];
+    if (!etapas.length) return res.status(400).json({ erro: 'O sistema de avaliação ainda não foi configurado pela Gestão.' });
+    let turmas;
+    if (req.body.turma_id) {
+      const tid = Number(req.body.turma_id);
+      const t = await pool.query(`SELECT id FROM turmas WHERE id = $1`, [tid]);
+      if (!t.rows.length) return res.status(404).json({ erro: 'Turma não encontrada.' });
+      turmas = [tid];
+    } else {
+      const r = await pool.query(`SELECT id FROM turmas WHERE status <> 'encerrada' ORDER BY id`);
+      turmas = r.rows.map(x => x.id);
+    }
+    let avaliacoes_criadas = 0, turmas_afetadas = 0;
+    for (const tid of turmas) {
+      const c = await aplicarModeloEtapasTurma(tid, etapas, bim);
+      if (c > 0) { turmas_afetadas++; avaliacoes_criadas += c; }
+    }
+    res.json({ bimestre: bim, turmas_processadas: turmas.length, turmas_afetadas, avaliacoes_criadas, etapas: etapas.map(e => e.nome) });
+  } catch (e) { console.error('Erro aplicar-modelo admin:', e); res.status(500).json({ erro: 'Erro ao gerar as etapas do bimestre.' }); }
+});
+
 // ============================================================
 // BACKUP DO BANCO DE DADOS
 // ============================================================
@@ -8243,7 +8287,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.20 (Desempenho por professor: relatorio individual, tela enxuta, coluna English Platform removida da nota final por ser so prospectiva)',
+      versao: '4.21 (Admin: gerar etapas de avaliacao do bimestre por turma ou em todas as turmas, sem duplicar)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
