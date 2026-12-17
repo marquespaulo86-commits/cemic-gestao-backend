@@ -5819,10 +5819,14 @@ app.get('/publico/portal/aluno/:id/notas', autenticarResponsavel, async (req, re
        WHERE av.turma_id = $1
        ORDER BY av.bimestre NULLS FIRST, av.data NULLS LAST, av.id`, [mat.turma_id, mat.matricula_id]);
     const medias = { 1: mediaBimDe(r.rows, 1), 2: mediaBimDe(r.rows, 2) };
-    // Média Final publicada aos pais somente após o professor encerrar o lançamento
-    const fin = (await pool.query(`SELECT media_final, resultado, notas_encerradas_em FROM matriculas WHERE id=$1`, [mat.matricula_id])).rows[0] || {};
+    // Média Final: aparece aos pais só depois que o professor encerrou (publicou), porém é
+    // calculada AO VIVO a partir das médias atuais dos dois bimestres — se uma nota mudar, acompanha.
+    const fin = (await pool.query(`SELECT notas_encerradas_em FROM matriculas WHERE id=$1`, [mat.matricula_id])).rows[0] || {};
     let mediaFinal = null, statusFinal = null;
-    if (fin.notas_encerradas_em && fin.media_final != null) { mediaFinal = Number(fin.media_final); statusFinal = statusFinalLabel(fin.resultado); }
+    if (fin.notas_encerradas_em && medias[1] != null && medias[2] != null) {
+      mediaFinal = Number((((medias[1] + medias[2]) / 2)).toFixed(2));
+      statusFinal = statusFinalLabel(mediaFinal >= 7 ? 'aprovado' : 'recuperacao');
+    }
     // Transparência: para a avaliação "Desempenho na Plataforma" ainda sem nota oficial
     // lançada, anexa a nota PARCIAL (acerto puro já calculado) como prévia, em vez de "a corrigir".
     const isDesemp = (nome) => /desempenho.*plataforma/i.test(nome || '');
@@ -8351,7 +8355,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.25 (autorizacao manual da rematricula libera o online independentemente das datas/janela/quitacao; media com divisor fixo; reprocessar Plataforma por aluno; helmet opcional)',
+      versao: '4.26 (Media Final ao vivo no boletim apos encerrar; autorizacao manual libera rematricula; media com divisor fixo; Plataforma por aluno)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
