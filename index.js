@@ -5753,14 +5753,20 @@ function mediaBimDe(rows, bim){
   const linhas = rows.filter(x => (x.bimestre || 1) === bim);
   const subNota = {};
   linhas.forEach(x => { if (x.substitui_avaliacao_id != null && x.nota != null) subNota[x.substitui_avaliacao_id] = Number(x.nota); });
-  const com = [];
-  linhas.filter(x => x.substitui_avaliacao_id == null).forEach(x => {
-    const nota = (subNota[x.id] != null) ? subNota[x.id] : x.nota;
-    if (nota != null) com.push({ nota: Number(nota), peso: Number(x.peso || 1) });
+  // Etapas do bimestre (exclui as de recuperação, que substituem e não somam).
+  const etapas = linhas.filter(x => x.substitui_avaliacao_id == null);
+  if (!etapas.length) return null;                 // bimestre sem etapas definidas
+  // Divisor FIXO: soma dos pesos de TODAS as etapas do bimestre (3, no padrão de peso 1).
+  // Nota faltante conta como ZERO — a média é sempre dividida pelo total de etapas, nunca por menos.
+  let algumaNota = false, so = 0, sp = 0;
+  etapas.forEach(x => {
+    const peso = Number(x.peso || 1);
+    const bruta = (subNota[x.id] != null) ? subNota[x.id] : x.nota;  // nota de recuperação substitui a da etapa
+    if (bruta != null) algumaNota = true;
+    so += (bruta != null ? Number(bruta) : 0) * peso;                // faltante = 0
+    sp += peso;                                                      // divisor inclui a etapa mesmo sem nota
   });
-  if (!com.length) return null;
-  const sp = com.reduce((s, t) => s + t.peso, 0);
-  const so = com.reduce((s, t) => s + t.nota * t.peso, 0);
+  if (!algumaNota) return null;                    // aluno sem nenhuma nota no bimestre: boletim mostra "—"
   return sp > 0 ? Number((so / sp).toFixed(2)) : null;
 }
 async function mediasDoAluno(turmaId, matriculaId){
@@ -8342,7 +8348,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.23 (helmet opcional; reprocessar nota da Plataforma por aluno; 2o bimestre ate 16/12; etapas de avaliacao por turma/todas)',
+      versao: '4.24 (media do bimestre com divisor fixo: nota faltante conta como zero, soma dividida pelo total de etapas; reprocessar Plataforma por aluno; helmet opcional)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
