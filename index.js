@@ -5432,7 +5432,7 @@ app.get('/admin/turmas/:id/notas-grade', autenticar, somenteGestao, async (req, 
     const t = await pool.query(`SELECT id, nome FROM turmas WHERE id = $1`, [req.params.id]);
     if (!t.rows.length) return res.status(404).json({ erro: 'Turma não encontrada.' });
     const avs = await pool.query(
-      `SELECT id, nome, peso, bimestre, (nome ILIKE '%desempenho%plataforma%') AS auto
+      `SELECT id, nome, peso, bimestre, substitui_avaliacao_id, (nome ILIKE '%desempenho%plataforma%') AS auto
          FROM avaliacoes WHERE turma_id = $1 ORDER BY bimestre NULLS FIRST, id`, [req.params.id]);
     const alunos = await pool.query(
       `SELECT m.id AS matricula_id, a.id AS aluno_id, a.nome FROM matriculas m JOIN alunos a ON a.id = m.aluno_id
@@ -8366,7 +8366,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.27 (previa de recuperacao no boletim antes do encerramento; Media Final ao vivo; autorizacao manual rematricula; media divisor fixo)',
+      versao: '4.28 (grade Ajustes de Notas com media divisor fixo ÷etapas no admin; notas-grade expoe substitui_avaliacao_id; previa de recuperacao; Media Final ao vivo; autorizacao manual rematricula)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
