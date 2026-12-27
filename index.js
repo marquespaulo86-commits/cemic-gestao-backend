@@ -5747,31 +5747,57 @@ app.get('/publico/portal/aluno/:id/conteudos', autenticarResponsavel, async (req
   } catch (e) { console.error('Erro portal conteudos:', e); res.status(500).json({ erro: 'Erro ao carregar os conteúdos.' }); }
 });
 
-// Média ponderada de um bimestre a partir das linhas (avaliacoes+nota) de um aluno.
-// A nota de recuperação (substitui_avaliacao_id) substitui a avaliação-alvo no cálculo.
+// Nome de etapa automática da Plataforma (nunca é alvo de substituição por reposição).
+function ehEtapaPlataforma(nome){ return /desempenho.*plataforma/i.test(nome || ''); }
+
+// Aplica a regra da 2ª Chamada/Reposição sobre as etapas regulares de um aluno (muta o array `etapas`,
+// cada item {peso, nota(null=em branco), prova(bool)}). Para cada nota de reposição disponível:
+//  - alvo elegível = apenas PROVAS (poupa a Plataforma automática);
+//  - prioridade: etapa ZERO ou EM BRANCO; não havendo, a MENOR nota de prova abaixo de 7,0;
+//  - substitui SOMENTE SE MELHORAR (mantém a maior; em branco conta como 0).
+// Retorna true se alguma substituição foi aplicada.
+function aplicarReposicoes(etapas, reposicoes){
+  let aplicou = false;
+  (reposicoes || []).slice().sort((a, b) => b - a).forEach(rep => {
+    const cand = etapas.filter(e => e.prova);
+    if (!cand.length) return;
+    const zeros = cand.filter(e => e.nota == null || e.nota === 0);
+    let alvo = null;
+    if (zeros.length) alvo = zeros[0];                                   // zero/em branco tem prioridade
+    else { const ab = cand.filter(e => e.nota != null && e.nota < 7).sort((a, b) => a.nota - b.nota); alvo = ab.length ? ab[0] : null; }
+    if (!alvo) return;                                                   // nenhuma prova elegível: reposição não altera
+    const atual = alvo.nota == null ? 0 : alvo.nota;
+    if (rep > atual) { alvo.nota = rep; aplicou = true; }                // só se melhorar
+  });
+  return aplicou;
+}
+
+// Média de um bimestre a partir das linhas (avaliacoes+nota) de um aluno.
+// DIVISOR FIXO: soma dos pesos de TODAS as etapas regulares; nota faltante = 0 (nunca divide por menos).
+// A 2ª Chamada/Reposição (substitui_avaliacao_id != null) NÃO entra no divisor — ela substitui, por aluno,
+// a nota zero/em branco ou a menor nota de prova abaixo de 7,0, e somente se melhorar (ver aplicarReposicoes).
 function mediaBimDe(rows, bim){
   const linhas = rows.filter(x => (x.bimestre || 1) === bim);
-  const subNota = {};
-  linhas.forEach(x => { if (x.substitui_avaliacao_id != null && x.nota != null) subNota[x.substitui_avaliacao_id] = Number(x.nota); });
-  // Etapas do bimestre (exclui as de recuperação, que substituem e não somam).
-  const etapas = linhas.filter(x => x.substitui_avaliacao_id == null);
+  // Etapas regulares (contam na média): substitui_avaliacao_id == null. A Plataforma conta, mas é marcada prova:false.
+  const etapas = linhas
+    .filter(x => x.substitui_avaliacao_id == null)
+    .map(x => ({ peso: Number(x.peso || 1), nota: x.nota != null ? Number(x.nota) : null, prova: !ehEtapaPlataforma(x.nome) }));
   if (!etapas.length) return null;                 // bimestre sem etapas definidas
-  // Divisor FIXO: soma dos pesos de TODAS as etapas do bimestre (3, no padrão de peso 1).
-  // Nota faltante conta como ZERO — a média é sempre dividida pelo total de etapas, nunca por menos.
+  // Notas de 2ª chamada/reposição lançadas para este aluno (pode haver mais de uma).
+  const reposicoes = linhas.filter(x => x.substitui_avaliacao_id != null && x.nota != null).map(x => Number(x.nota));
+  aplicarReposicoes(etapas, reposicoes);
   let algumaNota = false, so = 0, sp = 0;
-  etapas.forEach(x => {
-    const peso = Number(x.peso || 1);
-    const bruta = (subNota[x.id] != null) ? subNota[x.id] : x.nota;  // nota de recuperação substitui a da etapa
-    if (bruta != null) algumaNota = true;
-    so += (bruta != null ? Number(bruta) : 0) * peso;                // faltante = 0
-    sp += peso;                                                      // divisor inclui a etapa mesmo sem nota
+  etapas.forEach(e => {
+    if (e.nota != null) algumaNota = true;
+    so += (e.nota != null ? e.nota : 0) * e.peso;   // faltante = 0
+    sp += e.peso;                                   // divisor inclui a etapa mesmo sem nota
   });
   if (!algumaNota) return null;                    // aluno sem nenhuma nota no bimestre: boletim mostra "—"
   return sp > 0 ? Number((so / sp).toFixed(2)) : null;
 }
 async function mediasDoAluno(turmaId, matriculaId){
   const r = await pool.query(
-    `SELECT av.id, av.peso, av.bimestre, av.substitui_avaliacao_id, n.nota
+    `SELECT av.id, av.nome, av.peso, av.bimestre, av.substitui_avaliacao_id, n.nota
        FROM avaliacoes av LEFT JOIN notas n ON n.avaliacao_id = av.id AND n.matricula_id = $2
       WHERE av.turma_id = $1`, [turmaId, matriculaId]);
   return { 1: mediaBimDe(r.rows, 1), 2: mediaBimDe(r.rows, 2) };
@@ -6671,6 +6697,34 @@ app.post('/admin/avaliacoes/aplicar-modelo', autenticar, somenteGestao, async (r
     }
     res.json({ bimestre: bim, turmas_processadas: turmas.length, turmas_afetadas, avaliacoes_criadas, etapas: etapas.map(e => e.nome) });
   } catch (e) { console.error('Erro aplicar-modelo admin:', e); res.status(500).json({ erro: 'Erro ao gerar as etapas do bimestre.' }); }
+});
+
+// Gestão: cria a etapa de "2ª Chamada / Reposição" de um bimestre numa turma (não duplica).
+// Essa etapa NÃO entra no divisor da média; ela carrega, por aluno, a nota da reposição e o sistema
+// a aplica automaticamente sobre a nota zero/em branco ou a menor nota de prova abaixo de 7,0 (só se melhorar).
+// O substitui_avaliacao_id aponta para uma prova do bimestre apenas como MARCADOR — o alvo real é por aluno.
+app.post('/admin/turmas/:id/gerar-reposicao', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const bim = Number(req.body.bimestre);
+    if (![1, 2].includes(bim)) return res.status(400).json({ erro: 'Informe o bimestre (1 ou 2).' });
+    const t = await pool.query(`SELECT id FROM turmas WHERE id = $1`, [req.params.id]);
+    if (!t.rows.length) return res.status(404).json({ erro: 'Turma não encontrada.' });
+    // Já existe uma etapa de reposição neste bimestre?
+    const ja = await pool.query(
+      `SELECT id, nome FROM avaliacoes WHERE turma_id = $1 AND bimestre IS NOT DISTINCT FROM $2 AND substitui_avaliacao_id IS NOT NULL ORDER BY id LIMIT 1`,
+      [req.params.id, bim]);
+    if (ja.rows.length) return res.json({ criada: false, avaliacao_id: ja.rows[0].id, nome: ja.rows[0].nome, ja_existia: true });
+    // Marcador: uma prova regular do bimestre (preferência) — exclui a Plataforma automática.
+    const etps = await pool.query(
+      `SELECT id, nome FROM avaliacoes WHERE turma_id = $1 AND bimestre IS NOT DISTINCT FROM $2 AND substitui_avaliacao_id IS NULL ORDER BY id`,
+      [req.params.id, bim]);
+    if (!etps.rows.length) return res.status(400).json({ erro: 'Gere primeiro as etapas do bimestre nesta turma.' });
+    const prova = etps.rows.find(e => !ehEtapaPlataforma(e.nome)) || etps.rows[0];
+    const ins = await pool.query(
+      `INSERT INTO avaliacoes (turma_id, nome, peso, bimestre, substitui_avaliacao_id) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+      [req.params.id, '2ª Chamada / Reposição', 1, bim, prova.id]);
+    res.json({ criada: true, avaliacao_id: ins.rows[0].id, nome: '2ª Chamada / Reposição', bimestre: bim });
+  } catch (e) { console.error('Erro gerar reposição:', e); res.status(500).json({ erro: 'Erro ao gerar a etapa de reposição.' }); }
 });
 
 // ============================================================
@@ -8207,7 +8261,8 @@ app.get('/admin/rematricula/turmas-geradas', autenticar, somenteGestao, async (r
   try {
     const cfg = await remConfig();
     const r = await pool.query(
-      `SELECT t.id, t.nome, t.turno, t.semestre, t.gerada_de_turma_id, c.nome AS curso_nome, n.nome AS nivel_nome,
+      `SELECT t.id, t.nome, t.turno, t.semestre, t.gerada_de_turma_id, t.nivel_id, t.plataforma_modulo,
+              c.nome AS curso_nome, n.nome AS nivel_nome,
               og.nome AS origem_nome,
               COUNT(rm.id)::int AS total,
               COUNT(rm.id) FILTER (WHERE rm.status='efetivada')::int AS efetivados
@@ -8220,6 +8275,31 @@ app.get('/admin/rematricula/turmas-geradas', autenticar, somenteGestao, async (r
         ORDER BY t.nome`, [cfg.semestre]);
     res.json({ semestre: cfg.semestre, turmas: r.rows });
   } catch (e) { console.error('Erro turmas geradas:', e); res.status(500).json({ erro: 'Erro ao listar turmas 2027.1.' }); }
+});
+
+// Gestão: CORRIGIR uma turma 2027.1 já gerada — altera apenas nome, nível e módulo da plataforma.
+// NÃO regera as pré-rematrículas (diferente de gerar-rematricula); o turno é herdado e não muda aqui.
+app.post('/admin/turmas/:id/editar-destino-rematricula', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const cfg = await remConfig();
+    const destino = (await pool.query(`SELECT * FROM turmas WHERE id=$1`, [req.params.id])).rows[0];
+    if (!destino) return res.status(404).json({ erro: 'Turma 2027.1 não encontrada.' });
+    if (destino.semestre !== cfg.semestre || !destino.gerada_de_turma_id) return res.status(400).json({ erro: 'Esta turma não é uma turma de rematrícula gerada.' });
+    const nome = String(req.body.nome || '').trim();
+    if (!nome) return res.status(400).json({ erro: 'Informe o nome da turma.' });
+    const nivelId = req.body.nivel_id ? Number(req.body.nivel_id) : destino.nivel_id;
+    const nv = (await pool.query(`SELECT id FROM niveis WHERE id=$1`, [nivelId])).rows[0];
+    if (!nv) return res.status(400).json({ erro: 'Nível de destino inválido.' });
+    const plataformaModulo = (req.body.plataforma_modulo !== undefined)
+      ? (String(req.body.plataforma_modulo || '').trim() || null)
+      : destino.plataforma_modulo;
+    await pool.query(`UPDATE turmas SET nome=$1, nivel_id=$2, plataforma_modulo=$3 WHERE id=$4`, [nome, nivelId, plataformaModulo, destino.id]);
+    res.json({ ok: true, turma_destino: { id: destino.id, nome, nivel_id: nivelId, plataforma_modulo: plataformaModulo } });
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ erro: 'Já existe uma turma com esse nome em 2027.1. Escolha outro nome.' });
+    console.error('Erro editar destino rematrícula:', e);
+    res.status(500).json({ erro: 'Erro ao salvar as correções.' });
+  }
 });
 
 // Alunos (pré-rematriculados) de uma turma 2027.1, por código, com status
@@ -8366,7 +8446,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.28 (grade Ajustes de Notas com media divisor fixo ÷etapas no admin; notas-grade expoe substitui_avaliacao_id; previa de recuperacao; Media Final ao vivo; autorizacao manual rematricula)',
+      versao: '4.30 (Rematrícula 2027.1: editar turma já gerada só corrige nome/nível/módulo via Salvar, sem regerar pré-rematrículas; turmas-geradas expõe nivel_id e plataforma_modulo; 2ª Chamada/Reposição automática; divisor fixo ÷etapas)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
