@@ -8318,6 +8318,66 @@ app.get('/admin/rematricula/turma-destino/:id', autenticar, somenteGestao, async
   } catch (e) { console.error('Erro turma destino rematrícula:', e); res.status(500).json({ erro: 'Erro ao listar os alunos.' }); }
 });
 
+// Gestão: relatório consolidado das rematrículas 2027.1 — todas as turmas geradas com a situação de cada aluno.
+app.get('/admin/rematricula/relatorio', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const cfg = await remConfig();
+    const turmas = (await pool.query(
+      `SELECT t.id, t.nome, t.turno, c.nome AS curso_nome, n.nome AS nivel_nome, og.nome AS origem_nome
+         FROM turmas t JOIN niveis n ON n.id=t.nivel_id JOIN cursos c ON c.id=n.curso_id
+         LEFT JOIN turmas og ON og.id=t.gerada_de_turma_id
+        WHERE t.semestre=$1 AND t.gerada_de_turma_id IS NOT NULL
+        ORDER BY t.nome`, [cfg.semestre])).rows;
+    const out = [];
+    let tot = 0, efet = 0, pagos = 0, pend = 0, aceites = 0, quitados = 0;
+    for (const t of turmas) {
+      const alunos = (await pool.query(
+        `SELECT a.id AS aluno_id, a.nome, a.codigo, rm.status, rm.aceite_termo, rm.matricula_nova_id
+           FROM rematriculas_2027 rm JOIN alunos a ON a.id=rm.aluno_id
+          WHERE rm.turma_destino_id=$1 AND rm.semestre=$2
+          ORDER BY a.nome`, [t.id, cfg.semestre])).rows;
+      const lista = []; let te = 0, tp = 0, tpd = 0;
+      for (const al of alunos) {
+        const quit = await remQuitado(al.aluno_id, cfg.corte);
+        if (al.status === 'efetivada') te++; else if (al.status === 'pago') tp++; else tpd++;
+        if (al.aceite_termo) aceites++;
+        if (quit) quitados++;
+        lista.push({ nome: al.nome, codigo: al.codigo, status: al.status, aceite_termo: !!al.aceite_termo, quitado: quit, matriculado: !!al.matricula_nova_id });
+      }
+      tot += alunos.length; efet += te; pagos += tp; pend += tpd;
+      out.push({ id: t.id, nome: t.nome, curso_nome: t.curso_nome, nivel_nome: t.nivel_nome, turno: t.turno, origem_nome: t.origem_nome,
+                 total: alunos.length, efetivados: te, pagos: tp, pendentes: tpd, alunos: lista });
+    }
+    res.json({ semestre: cfg.semestre, gerado_em: new Date().toISOString(),
+               resumo: { turmas: turmas.length, total: tot, efetivados: efet, pagos, pendentes: pend, aceite_termo: aceites, quitados },
+               turmas: out });
+  } catch (e) { console.error('Erro relatório rematrícula:', e); res.status(500).json({ erro: 'Erro ao gerar o relatório.' }); }
+});
+
+// Gestão: busca direta de aluno pré-rematriculado nas turmas 2027.1 geradas (por nome ou código),
+// para autorizar a rematrícula online sem abrir turma por turma.
+app.get('/admin/rematricula/buscar-aluno', autenticar, somenteGestao, async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) return res.json({ itens: [] });
+    const cfg = await remConfig();
+    const termo = '%' + q.replace(/[%_]/g, '\\$&') + '%';
+    const r = await pool.query(
+      `SELECT a.id AS aluno_id, a.nome, a.codigo,
+              rm.id AS rem_id, rm.turma_destino_id, td.nome AS turma_destino_nome,
+              rm.status, rm.aceite_termo, rm.autorizacao_manual
+         FROM rematriculas_2027 rm
+         JOIN alunos a ON a.id = rm.aluno_id
+         JOIN turmas td ON td.id = rm.turma_destino_id AND td.gerada_de_turma_id IS NOT NULL
+        WHERE rm.semestre = $1 AND (a.nome ILIKE $2 OR a.codigo ILIKE $2)
+        ORDER BY a.nome
+        LIMIT 30`, [cfg.semestre, termo]);
+    const itens = [];
+    for (const row of r.rows) itens.push({ ...row, quitado: await remQuitado(row.aluno_id, cfg.corte) });
+    res.json({ semestre: cfg.semestre, corte: cfg.corte, itens });
+  } catch (e) { console.error('Erro busca aluno rematrícula:', e); res.status(500).json({ erro: 'Erro ao buscar o aluno.' }); }
+});
+
 app.use(express.static(PASTA_PUBLIC));
 app.get('/', (req, res) => {
   const arquivo = path.join(PASTA_PUBLIC, 'index.html');
@@ -8446,7 +8506,7 @@ app.get('/health', async (req, res) => {
     res.json({
       status: (erroInicializacao || falhasMigracao.length) ? 'degradado' : 'ok',
       sistema: 'CEMIC Gestão',
-      versao: '4.30 (Rematrícula 2027.1: editar turma já gerada só corrige nome/nível/módulo via Salvar, sem regerar pré-rematrículas; turmas-geradas expõe nivel_id e plataforma_modulo; 2ª Chamada/Reposição automática; divisor fixo ÷etapas)',
+      versao: '4.32 (Rematrícula 2027.1: busca direta de aluno por nome/código nas turmas geradas para autorizar online sem abrir turma; Relatório; editar turma gerada; 2ª Chamada/Reposição)',
       inicializacao: erroInicializacao || 'ok',
       migracoes_com_falha: falhasMigracao
     });
